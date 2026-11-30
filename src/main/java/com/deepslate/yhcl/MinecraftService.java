@@ -1791,7 +1791,7 @@ public final class MinecraftService {
         vars.put("version_type", root.path("type").asText("release"));
         vars.put("natives_directory", nativesDir.toString());
         vars.put("launcher_name", "YHCL");
-        vars.put("launcher_version", "0.1.3beta");
+        vars.put("launcher_version", Launcher.VERSION);
         vars.put("classpath", cp);
         vars.put("classpath_separator", ";");
         vars.put("user_properties", "{}");

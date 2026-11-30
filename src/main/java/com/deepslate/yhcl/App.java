@@ -726,6 +726,20 @@ public final class App extends Application {
         log("YHCL 已启动。游戏目录：" + mc.gameDir);
         silentRefresh();
         startFxWatchdog();
+        checkUpdateInBackground();
+    }
+
+    /** 启动后静默检查更新：有新版只 toast + 日志提示，不弹窗打扰；网络失败静默跳过 */
+    private void checkUpdateInBackground() {
+        pool.submit(() -> {
+            try {
+                UpdateChecker.Latest l = UpdateChecker.check(Launcher.VERSION);
+                if (l != null) Platform.runLater(() -> {
+                    log("发现新版本 " + l.tag() + "（来源：" + l.source() + "），可在设置页「关于与更新」查看详情");
+                    showToast("发现新版本 " + l.tag() + "，设置页可查看详情", false);
+                });
+            } catch (Exception ignored) { }   // 断网/仓库不可达时安静跳过，不影响正常使用
+        });
     }
 
     /** FX 线程心跳（看门狗线程写） */
@@ -2145,7 +2159,7 @@ public final class App extends Application {
 
         Region spacer = new Region();
         VBox.setVgrow(spacer, Priority.ALWAYS);
-        Label ver = new Label("v0.1.3beta");
+        Label ver = new Label("v" + Launcher.VERSION);
         ver.getStyleClass().addAll("muted-2", "small");
 
         Region gap = new Region();
@@ -5793,7 +5807,48 @@ public final class App extends Application {
         memOptBox.setOnAction(e -> { memOptimize = memOptBox.isSelected(); saveConfig(); });
         memCard.getChildren().add(memOptBox);
 
-        VBox panel = new VBox(16, title, dirCard, memCard, javaCard, dlCard, winCard, skinCard, bgCard, advCard);
+        /* 关于与更新（自更新：Gitee 优先、GitHub 回退） */
+        Label aboutTip = new Label("关于与更新");
+        aboutTip.getStyleClass().add("muted");
+        Label curVerLb = new Label("当前版本：v" + Launcher.VERSION);
+        curVerLb.getStyleClass().addAll("muted", "small");
+        Button checkUpdBtn = new Button("检查更新");
+        checkUpdBtn.getStyleClass().add("accent-btn");
+        checkUpdBtn.setOnAction(e -> {
+            checkUpdBtn.setDisable(true);
+            checkUpdBtn.setText("检查中…");
+            pool.submit(() -> {
+                UpdateChecker.Latest l = null;
+                String ferr = null;
+                try {
+                    l = UpdateChecker.check(Launcher.VERSION);
+                } catch (Exception ex) {
+                    ferr = ex.getMessage();
+                }
+                final UpdateChecker.Latest fl = l;
+                final String fErr = ferr;
+                Platform.runLater(() -> {
+                    checkUpdBtn.setText("检查更新");
+                    checkUpdBtn.setDisable(false);
+                    if (fErr != null) {
+                        showUpdateDialog("检查更新失败", "网络不通或仓库不可达", fErr, null);
+                    } else if (fl == null) {
+                        showUpdateDialog("已是最新版本", "v" + Launcher.VERSION,
+                                "当前已是最新版本，无需更新。", null);
+                    } else {
+                        String extra = fl.assetUrl() != null
+                                ? "发布页可直接下载安装包。" : "请前往发布页手动下载。";
+                        showUpdateDialog("发现新版本 " + fl.tag(), "数据源：" + fl.source() + "　" + extra,
+                                "点「打开发布页」用浏览器打开，下载新版后替换旧的 YHCL.exe 即可。",
+                                fl.pageUrl());
+                    }
+                });
+            });
+        });
+        VBox aboutCard = new VBox(10, aboutTip, curVerLb, checkUpdBtn);
+        aboutCard.getStyleClass().add("card");
+
+        VBox panel = new VBox(16, title, dirCard, memCard, javaCard, dlCard, winCard, skinCard, bgCard, advCard, aboutCard);
         panel.getStyleClass().add("panel");
 
                 ScrollPane scroll = new ScrollPane(panel);
@@ -7100,6 +7155,84 @@ public final class App extends Application {
             log("已在浏览器打开 Java 官方下载页：" + url);
         } catch (Exception ex) {
             log("无法自动打开浏览器，请手动访问 " + url);
+            showToast("无法自动打开浏览器", true);
+        }
+    }
+
+    /**
+     * 更新提示弹窗：与启动器同风格的浅色卡片 + 圆角徽标；
+     * pageUrl 非空时显示「打开发布页」（一键浏览器打开）与「稍后再说」，为空时只显示「我知道了」。
+     */
+    private void showUpdateDialog(String title, String subtitle, String message, String pageUrl) {
+        if (!Platform.isFxApplicationThread()) {
+            Platform.runLater(() -> showUpdateDialog(title, subtitle, message, pageUrl));
+            return;
+        }
+        Stage st = new Stage();
+        st.initModality(Modality.APPLICATION_MODAL);
+        st.initOwner(rootPane.getScene().getWindow());
+        st.setTitle("检查更新");
+        st.setResizable(false);
+
+        Label badge = new Label(pageUrl != null ? "↑" : "i");
+        badge.setStyle("-fx-background-color: linear-gradient(from 0% 0% to 100% 100%, #2dd4bf, #0d9488);"
+                + " -fx-background-radius: 16; -fx-text-fill: white; -fx-font-size: 20px;"
+                + " -fx-font-weight: 900; -fx-min-width: 36; -fx-min-height: 36; -fx-alignment: center;");
+
+        Label head = new Label(title);
+        head.getStyleClass().add("h2");
+        Label sub = new Label(subtitle);
+        sub.getStyleClass().addAll("small", "muted");
+        sub.setWrapText(true);
+        sub.setMaxWidth(420);
+        VBox headBox = new VBox(3, head, sub);
+        HBox header = new HBox(12, badge, headBox);
+        header.setAlignment(Pos.CENTER_LEFT);
+
+        Label tip = new Label(message);
+        tip.getStyleClass().add("muted");
+        tip.setWrapText(true);
+        tip.setMaxWidth(430);
+
+        HBox btns;
+        if (pageUrl != null) {
+            Button later = new Button("稍后再说");
+            later.getStyleClass().add("ghost-btn");
+            later.setOnAction(e -> st.close());
+            Button open = new Button("打开发布页");
+            open.getStyleClass().add("accent-btn");
+            open.setOnAction(e -> {
+                st.close();
+                openUpdatePage(pageUrl);
+            });
+            btns = new HBox(10, later, open);
+        } else {
+            Button ok = new Button("我知道了");
+            ok.getStyleClass().add("ghost-btn");
+            ok.setOnAction(e -> st.close());
+            btns = new HBox(ok);
+        }
+        btns.setAlignment(Pos.CENTER_RIGHT);
+
+        VBox box = new VBox(16, header, tip, btns);
+        box.setPadding(new Insets(26));
+        box.setPrefWidth(490);
+
+        Scene scene = new Scene(box);
+        scene.setFill(Color.web("#f4fbfa"));
+        var css = getClass().getResource(DARKSLATE_CSS);
+        if (css != null) scene.getStylesheets().add(css.toExternalForm());
+        st.setScene(scene);
+        st.show();
+    }
+
+    /** 用系统浏览器打开发布页（失败则提示，不抛异常） */
+    private void openUpdatePage(String url) {
+        try {
+            Desktop.getDesktop().browse(URI.create(url));
+            log("已在浏览器打开发布页：" + url);
+        } catch (Exception ex) {
+            log("无法自动打开发布页：" + ex.getMessage());
             showToast("无法自动打开浏览器", true);
         }
     }

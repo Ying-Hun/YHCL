@@ -57,7 +57,7 @@ public final class YggdrasilAuth {
     private static JsonNode postJson(String url, ObjectNode payload) throws Exception {
         HttpRequest req = HttpRequest.newBuilder(URI.create(url))
                 .timeout(Duration.ofSeconds(30))
-                .header("User-Agent", "YHCL/0.1.3beta (Java launcher)")
+                .header("User-Agent", "YHCL/" + Launcher.VERSION + " (Java launcher)")
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(MAPPER.writeValueAsString(payload), StandardCharsets.UTF_8))
                 .build();

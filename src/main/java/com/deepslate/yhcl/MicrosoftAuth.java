@@ -289,7 +289,7 @@ public final class MicrosoftAuth {
     }
 
     private static HttpRequest.Builder withUa(HttpRequest.Builder b) {
-        return b.header("User-Agent", "YHCL/0.1.3beta (Java launcher)");
+        return b.header("User-Agent", "YHCL/" + Launcher.VERSION + " (Java launcher)");
     }
 
     private static String postForm(String url, Map<String, String> form) throws Exception {
