@@ -4,7 +4,7 @@
 
     <groupId>com.deepslate</groupId>
     <artifactId>yhcl</artifactId>
-    <version>0.1.2beta</version>
+    <version>0.1.3beta</version>
 
     <properties>
         <maven.compiler.release>21</maven.compiler.release>
@@ -81,6 +81,16 @@
                                         <exclude>META-INF/*.SF</exclude>
                                         <exclude>META-INF/*.DSA</exclude>
                                         <exclude>META-INF/*.RSA</exclude>
+                                    </excludes>
+                                </filter>
+                                <!-- 只保留 Windows x86_64 的 WebP 原生解码库：
+                                     Linux/Mac/32位 共约 5.7MB 在本启动器（Windows 专用）中永远用不到 -->
+                                <filter>
+                                    <artifact>com.luciad.imageio:webp-imageio</artifact>
+                                    <excludes>
+                                        <exclude>native/Linux/**</exclude>
+                                        <exclude>native/Mac/**</exclude>
+                                        <exclude>native/Windows/x86/**</exclude>
                                     </excludes>
                                 </filter>
                             </filters>

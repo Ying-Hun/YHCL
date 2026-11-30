@@ -104,6 +104,7 @@ public final class MinecraftService {
     /** 下载源设置的展示文案 */
     public static String sourceLabel(String mode) {
         return switch (mode) {
+            case "auto" -> "智能测速（自动选最快）";
             case "mirror_first" -> "BMCLAPI 镜像优先";
             case "official_only" -> "仅官方源";
             case "mirror_only" -> "仅 BMCLAPI 镜像";
@@ -890,6 +891,11 @@ public final class MinecraftService {
         if (src.isEmpty()) src = new ArrayList<>(bases);
         if ("mirror_first".equals(metaSourceMode))
             src.sort((a, b) -> Boolean.compare(!a.contains("bangbang93"), !b.contains("bangbang93")));
+        else if ("auto".equals(metaSourceMode) && src.size() == 2) {
+            // 智能测速档：按源主机实测速度排起跑顺序（快者先竞速），结果同步进 5 分钟缓存
+            long a = speedOf(src.get(0) + "/"), b = speedOf(src.get(1) + "/");
+            if (b > a) Collections.reverse(src);
+        }
         int n = src.size();
         ExecutorService pool = Executors.newFixedThreadPool(n);
         ExecutorCompletionService<Boolean> ecs = new ExecutorCompletionService<>(pool);
@@ -1785,7 +1791,7 @@ public final class MinecraftService {
         vars.put("version_type", root.path("type").asText("release"));
         vars.put("natives_directory", nativesDir.toString());
         vars.put("launcher_name", "YHCL");
-        vars.put("launcher_version", "0.1.2beta");
+        vars.put("launcher_version", "0.1.3beta");
         vars.put("classpath", cp);
         vars.put("classpath_separator", ";");
         vars.put("user_properties", "{}");
@@ -2215,6 +2221,29 @@ public final class MinecraftService {
         return got <= 0 || elapsed <= 0 ? -1 : got * 1_000_000_000L / elapsed;
     }
 
+    /** 设置页「立即测速」：现场实测官方源与 BMCLAPI 镜像下行速度并写入缓存，返回人话对比报告 */
+    public String speedTestReport() {
+        String official = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+        String mirrorUrl = mirror(official);
+        long s0 = measureSpeed(official), s1 = measureSpeed(mirrorUrl);
+        long now = System.currentTimeMillis();
+        SPEED_CACHE.put(hostOf(official), new long[]{s0, now});   // 现场结果同步进缓存，下载直接受益
+        SPEED_CACHE.put(hostOf(mirrorUrl), new long[]{s1, now});
+        StringBuilder sb = new StringBuilder();
+        sb.append("官方源：").append(fmtSpeed(s0)).append("\n");
+        sb.append("BMCLAPI 镜像：").append(fmtSpeed(s1)).append("\n\n");
+        if (s0 <= 0 && s1 <= 0) sb.append("两源均测速失败，可能是网络受限。");
+        else if (s1 > s0) sb.append("镜像更快 →「智能测速」将优先镜像源。");
+        else sb.append("官方更快 →「智能测速」将优先官方源。");
+        return sb.toString();
+    }
+
+    private static String fmtSpeed(long bps) {
+        if (bps <= 0) return "不可用";
+        if (bps >= 1024 * 1024) return String.format("%.1f MB/s", bps / 1024.0 / 1024.0);
+        return String.format("%.0f KB/s", bps / 1024.0);
+    }
+
     /**
      * 生成下载候选列表：按源选择模式排列官方/镜像源。
      * BMCLAPI 偶尔会把请求 302 到不稳定节点导致整条链路超时，
@@ -2226,6 +2255,18 @@ public final class MinecraftService {
     private List<String> candidates(String url, String mode) {
         String m = mirror(url);
         List<String> out = new ArrayList<>();
+        // 智能测速档：双源候选，直接信实测速度排（快者优先；测速失败让位；两源皆败镜像兜底
+        // ——国内直连官方常是黑洞）。与「优先」档的区别：优先档要快 25% 才翻转保护用户偏好，
+        // 智能档无门槛、每 5 分钟刷新一次实测结论。
+        if ("auto".equals(mode)) {
+            out.add(url);
+            if (!m.equals(url)) out.add(m);
+            if (out.size() == 2) {
+                long s0 = speedOf(out.get(0)), s1 = speedOf(out.get(1));
+                if (s1 >= s0) Collections.reverse(out);   // 镜像 >= 官方（含官方失败）→ 镜像优先
+            }
+            return out;
+        }
         switch (mode) {
             case "mirror_only" -> out.add(m);
             case "official_only" -> out.add(url);
@@ -2764,7 +2805,8 @@ public final class MinecraftService {
      * 游戏对 Java 有上下限：下限来自版本 json 的 javaVersion（低版本 Java 跑不了新类文件）；
      * 上限来自启动方式的硬约束——LaunchWrapper 时代（MC ≤ 1.12）会把 AppClassLoader 强转
      * URLClassLoader，Java 9+ 必然 ClassCastException，只接受 Java 8，绝不向上兜底。
-     * 本机没有合适版本时，自动从国内镜像下载托管运行时。
+     * 本机没有合适版本时只复用启动器目录下已有的托管运行时，绝不自动下载；缺失时抛错，
+     * 由 App 在启动前弹窗提示用户到官网安装。
      */
     private String resolveJava(int requiredMajor, int maxMajor, Consumer<String> log) {
         if (requiredMajor <= 0) requiredMajor = 8;
@@ -2790,7 +2832,7 @@ public final class MinecraftService {
 
         JavaLocator.JavaInfo pick = JavaLocator.pick(requiredMajor, maxMajor);
         if (pick == null) {
-            // 本机没有合适版本：先用启动器托管的运行时（此前自动下载的），没有就自动下载
+            // 本机没有合适版本：只复用启动器目录下已有的托管运行时（用户此前放入的），不自动下载
             String managed = useManagedJava(requiredMajor, maxMajor, log);
             if (managed != null) return managed;
 
@@ -2803,23 +2845,16 @@ public final class MinecraftService {
                 throw new IllegalStateException(
                         "找到的 " + range + " 都是裁剪版运行时（缺少 java.sql 等运行 Mod 必需的模块），" +
                                 "游戏启动会报 ClassNotFoundException: java.sql.Time。\n" +
-                                "自动下载完整版 Java 也失败了。解决方法（任选其一）：\n" +
-                                "1. 到 https://mirrors.tuna.tsinghua.edu.cn/Adoptium/8/jdk/x64/windows/\n" +
-                                "   （国内镜像）下载 OpenJDK8U-jdk_x64_windows_hotspot_*.zip，解压到任意目录，\n" +
-                                "   然后在「版本设置 → Java 路径」里选中其中的 java.exe；\n" +
-                                "2. 到 https://adoptium.net/temurin/releases/?version=" + need +
-                                " 下载安装完整版 Java（Windows x64 .msi，国外站点），安装后重新点「启动游戏」。");
+                                "请安装完整版 Java " + need + " 后重新点击「启动游戏」，" +
+                                "并在「版本设置 → Java 路径」里选中它的 java.exe。");
             }
             String found = all.isEmpty() ? "没有找到任何 Java"
                     : "只找到 " + String.join("、", all.stream()
                     .map(j -> "Java " + j.major).distinct().toList());
             throw new IllegalStateException(
                     "这个游戏需要 " + range + "，但" + found + "。\n" +
-                            "自动下载 Java 失败，请手动安装后重新点「启动游戏」：\n" +
-                            "国内镜像：https://mirrors.tuna.tsinghua.edu.cn/Adoptium/8/jdk/x64/windows/\n" +
-                            "（下载 OpenJDK8U-jdk_x64_windows_hotspot_*.zip 解压，在「版本设置 → Java 路径」里选其中的 java.exe）\n" +
-                            "国外站点：https://adoptium.net/temurin/releases/?version=" + need +
-                            "（Windows x64 .msi）");
+                            "请安装 Java " + need + " 后重新点击「启动游戏」" +
+                            (maxMajor == 8 ? "（该版本只能用 Java 8 运行）。" : "。"));
         }
 
         if (pick.major > requiredMajor)
@@ -2829,144 +2864,191 @@ public final class MinecraftService {
     }
 
     /**
-     * 启动器托管的 Java 运行时（gameDir/cache/runtime/jdkN）：
-     * 已下载过就直接用；没有则从国内镜像（清华 Tuna Adoptium）自动下载 Temurin，
-     * 失败回退官方 Adoptium API。失败返回 null（原因写日志）。
+     * 启动器目录下已有的托管 Java 运行时（gameDir/cache/runtime/jdkN）：
+     * 只在本地查找并复用，绝不联网下载；没有合适的返回 null。
      */
     private String useManagedJava(int requiredMajor, int maxMajor, Consumer<String> log) {
         Path dir = gameDir.resolve("cache").resolve("runtime");
-        if (Files.isDirectory(dir)) {
-            try (var s = Files.list(dir)) {
-                for (Path sub : s.sorted().toList()) {
-                    if (!Files.isDirectory(sub)) continue;
-                    JavaLocator.JavaInfo mi = JavaLocator.info(sub);
-                    if (mi != null && mi.major >= requiredMajor && mi.major <= maxMajor
-                            && JavaLocator.complete(sub)) {
-                        log.accept("使用启动器托管的 Java " + mi.major + "：" + sub);
-                        return mi.consoleExe().toString();
-                    }
+        if (!Files.isDirectory(dir)) return null;
+        try (var s = Files.list(dir)) {
+            for (Path sub : s.sorted().toList()) {
+                if (!Files.isDirectory(sub)) continue;
+                JavaLocator.JavaInfo mi = JavaLocator.info(sub);
+                if (mi != null && mi.major >= requiredMajor && mi.major <= maxMajor
+                        && JavaLocator.complete(sub)) {
+                    log.accept("使用启动器托管的 Java " + mi.major + "：" + sub);
+                    return mi.consoleExe().toString();
                 }
-            } catch (IOException ignored) { }
-        }
-
-        // 镜像只收录常用大版本：挑 [requiredMajor, maxMajor] 范围内镜像上有的最小版本
-        int want = -1;
-        for (int m : new int[]{8, 11, 17, 21})
-            if (m >= requiredMajor && m <= maxMajor) { want = m; break; }
-        if (want < 0) return null;
-
-        try {
-            log.accept("本机没有合适的 Java，正在自动下载 Temurin JDK " + want + "（国内镜像）…");
-            Path home = downloadManagedJava(want, dir, log);
-            JavaLocator.JavaInfo mi = JavaLocator.info(home);
-            if (mi != null && JavaLocator.complete(home)) {
-                log.accept("Java " + mi.major + " 下载完成：" + home);
-                return mi.consoleExe().toString();
             }
-            log.accept("下载的 Java 校验失败（缺少运行 Mod 必需模块），已丢弃。");
-        } catch (Exception e) {
-            log.accept("自动下载 Java " + want + " 失败：" + e.getMessage());
-        }
+        } catch (IOException ignored) { }
         return null;
     }
 
-    /** 下载并解压 Temurin JDK 到 runtime/jdk{major}，返回家目录 */
-    private Path downloadManagedJava(int major, Path runtimeDir, Consumer<String> log)
-            throws IOException, InterruptedException {
-        Files.createDirectories(runtimeDir);
-        List<String> urls = new ArrayList<>();
-        // 国内镜像优先：清华 Tuna 的 Adoptium 镜像（目录页解析出最新 zip 文件名）
-        String listing = "https://mirrors.tuna.tsinghua.edu.cn/Adoptium/" + major + "/jdk/x64/windows/";
+    /** 进游戏前的 Java 检查结果：ok=false 时 message 为面向用户的说明 */
+    public record JavaCheck(boolean ok, int requiredMajor, int maxMajor, String message) { }
+
+    /**
+     * 进游戏前检查本机是否有满足要求的 Java（只查不下载）。
+     * 筛选口径与 launch → resolveJava 一致，供 App 在真正启动前拦截：
+     * 没有 Java / 只有裁剪版 / 版本不匹配时返回 ok=false，由 App 弹窗提示用户到官网安装。
+     */
+    public JavaCheck checkJavaForLaunch(String id, String presetJavaPath) {
+        int need = 8;
+        int max = Integer.MAX_VALUE;
+        boolean launchWrapper = false;
         try {
-            String html = fetchText(listing);
-            Matcher m = Pattern.compile("href=\"(OpenJDK\\d+U-jdk_x64_windows_hotspot_[\\w.\\-]+\\.zip)\"")
-                    .matcher(html);
-            String best = null;
-            while (m.find()) {
-                String name = m.group(1);
-                if (best == null || name.compareTo(best) > 0) best = name;
-            }
-            if (best != null) {
-                urls.add(listing + best);
-                log.accept("镜像文件：" + best);
-            }
+            JsonNode root = loadRoot(id);
+            int n = root.path("javaVersion").path("majorVersion").asInt(0);
+            if (n > 0) need = n;
+            launchWrapper = "net.minecraft.launchwrapper.Launch".equals(root.path("mainClass").asText(""));
+            if (launchWrapper) max = 8;
         } catch (IOException e) {
-            log.accept("清华镜像暂不可用：" + e.getMessage());
-        }
-        // 回退官方 Adoptium API（国外，可能慢或不可达）
-        urls.add("https://api.adoptium.net/v3/binary/latest/" + major + "/ga/windows/x64/jdk/hotspot/normal/eclipse");
-        if (urls.isEmpty()) throw new IOException("没有可用的下载源");
-
-        Path zip = runtimeDir.resolve("jdk" + major + ".zip");
-        Files.deleteIfExists(zip);
-        // 下载期间持续摸一下看门狗，避免安装流程里误判网络挂死
-        AtomicBoolean dlDone = new AtomicBoolean(false);
-        Thread ticker = new Thread(() -> {
-            while (!dlDone.get()) {
-                monitor.touch();
-                try { Thread.sleep(3000); } catch (InterruptedException e) { return; }
-            }
-        }, "yhcl-java-dl-ticker");
-        ticker.setDaemon(true);
-        ticker.start();
-        try {
-            downloadFirstOf(urls, zip, null, 600);
-        } finally {
-            dlDone.set(true);
-            ticker.interrupt();
-        }
-        if (!validZip(zip)) {
-            Files.deleteIfExists(zip);
-            throw new IOException("下载的 Java 压缩包不完整");
+            return new JavaCheck(true, need, max, "");   // 版本定义问题交给 launch 自己报错
         }
 
-        // 解压到暂存目录再挪到位（zip 内是一层版本目录，如 jdk8u504-b01/）
-        Path staging = runtimeDir.resolve("jdk" + major + ".tmp");
-        deleteRecursive(staging);
-        Files.createDirectories(staging);
-        try {
-            unzip(zip, staging);
-            Path home = staging;
-            try (var s = Files.list(staging)) {
-                List<Path> kids = s.toList();
-                if (kids.size() == 1 && Files.isDirectory(kids.get(0))) home = kids.get(0);
-            }
-            Path target = runtimeDir.resolve("jdk" + major);
-            deleteRecursive(target);
-            Files.move(home, target);
-            return target;
-        } finally {
-            deleteRecursive(staging);
-            Files.deleteIfExists(zip);
+        // 1) 版本设置里手动指定的 Java（与 resolveJava 的校验口径一致）
+        if (presetJavaPath != null && !presetJavaPath.isBlank()) {
+            try {
+                Path jp = Path.of(presetJavaPath.trim());
+                if (!Files.exists(jp))
+                    return new JavaCheck(false, need, max,
+                            "版本设置里指定的 Java 路径不存在：" + presetJavaPath.trim()
+                                    + "\n请在「版本设置 → Java 路径」里重新选择，或清空后使用自动选择。");
+                JavaLocator.JavaInfo mi = JavaLocator.info(jp);
+                if (mi != null && (mi.major < need || mi.major > max))
+                    return new JavaCheck(false, need, max, launchWrapper
+                            ? "本版本只能用 Java 8 运行（LaunchWrapper 在 Java 9+ 上启动即崩），"
+                            + "但版本设置指定的是 Java " + mi.major + "。请改选 Java 8。"
+                            : "本版本需要 Java " + need + "，版本设置指定的是 Java " + mi.major + "。");
+                return new JavaCheck(true, need, max, "");
+            } catch (RuntimeException ignored) { }
         }
+
+        // 2) 全局「手动指定 Java」
+        if (!autoJava && javaPath != null && !javaPath.isBlank()) {
+            try {
+                Path jp = Path.of(javaPath.trim());
+                JavaLocator.JavaInfo mi = Files.exists(jp) ? JavaLocator.info(jp) : null;
+                if (mi != null && mi.major >= need && mi.major <= max && JavaLocator.complete(jp))
+                    return new JavaCheck(true, need, max, "");
+            } catch (RuntimeException ignored) { }
+        }
+
+        // 3) 自动选择（与 JavaLocator.pick 相同）
+        if (JavaLocator.pick(need, max) != null) return new JavaCheck(true, need, max, "");
+
+        List<JavaLocator.JavaInfo> all = JavaLocator.scan();
+        String range = max == 8 ? "Java 8" : "Java " + need + " 或更高版本";
+        final int needJ = need, maxJ = max;
+        boolean trimmedOnly = all.stream().anyMatch(j -> j.major >= needJ && j.major <= maxJ && !j.complete);
+        StringBuilder sb = new StringBuilder();
+        if (trimmedOnly)
+            sb.append("找到的 ").append(range)
+                    .append(" 都是裁剪版运行时（缺少运行 Mod 必需的模块 java.sql 等），无法启动游戏。\n");
+        else if (all.isEmpty())
+            sb.append("这个游戏需要 ").append(range).append("，但电脑上没有检测到任何 Java。\n");
+        else
+            sb.append("这个游戏需要 ").append(range).append("，但电脑上只找到 ")
+                    .append(String.join("、", all.stream().map(j -> "Java " + j.major).distinct().toList()))
+                    .append("。\n");
+        sb.append("请安装完整版 Java ").append(need)
+                .append(" 后重新点击「启动游戏」")
+                .append(max == 8 ? "（该版本只能用 Java 8 运行）。" : "。");
+        return new JavaCheck(false, need, max, sb.toString());
     }
 
-    /** 解压 zip 到目标目录（条目名按 / 归一，防目录穿越） */
-    private static void unzip(Path zipFile, Path destDir) throws IOException {
-        Path base = destDir.toAbsolutePath().normalize();
-        try (ZipFile zf = new ZipFile(zipFile.toFile())) {
-            Enumeration<? extends ZipEntry> en = zf.entries();
-            while (en.hasMoreElements()) {
-                ZipEntry e = en.nextElement();
-                String name = e.getName().replace('\\', '/');
-                Path out = base.resolve(name).normalize();
-                if (!out.startsWith(base)) throw new IOException("非法的 zip 条目：" + e.getName());
-                if (e.isDirectory()) { Files.createDirectories(out); continue; }
-                Files.createDirectories(out.getParent());
-                try (InputStream in = zf.getInputStream(e)) {
-                    Files.copy(in, out, StandardCopyOption.REPLACE_EXISTING);
-                }
+    /* ============ 启动前环境体检 ============ */
+    /** 体检单项：level = ok / warn / fail */
+    public record Preflight(String name, String level, String detail) {}
+
+    /**
+     * 启动前快速体检：只做本地 stat 与解析（毫秒级），不下载不校验哈希——补下交给 prepare。
+     * 致命项（版本定义缺失/损坏、Java 不匹配、磁盘将满）标 fail 由 App 弹窗确认；
+     * 可自动修复的（本体 jar、natives 缺失）标 warn 只记日志。
+     *
+     * @param presetJavaPath 版本设置指定的 Java（与启动同口径，空 = 自动选择）
+     * @param jvmArgsText    生效的 JVM 参数（版本覆盖全局），用于查 -Xmx 是否超过物理内存
+     */
+    public List<Preflight> preflight(String id, String presetJavaPath, String jvmArgsText) {
+        List<Preflight> out = new ArrayList<>();
+        Path vdir = gameDir.resolve("versions").resolve(id);
+
+        // 1) 版本定义：缺失或损坏都致命（launch 直接抛错，提前拦下给人话提示）
+        Path json = vdir.resolve(id + ".json");
+        if (!Files.isRegularFile(json)) {
+            out.add(new Preflight("版本定义", "fail",
+                    "缺少 " + id + ".json，该版本无法启动；请到「下载」页重新安装"));
+        } else {
+            try {
+                loadRoot(id);   // 真解析一遍，坏 JSON 同样拦下
+                out.add(new Preflight("版本定义", "ok", id + ".json 完整可解析"));
+            } catch (IOException e) {
+                out.add(new Preflight("版本定义", "fail",
+                        "版本定义损坏（" + e.getMessage() + "）；请删除该版本后重新安装"));
             }
         }
+
+        // 2) 游戏本体 jar：缺失不致命，prepare 会自动补下
+        Path jar = vdir.resolve(id + ".jar");
+        out.add(Files.isRegularFile(jar)
+                ? new Preflight("游戏本体", "ok", id + ".jar 已就绪")
+                : new Preflight("游戏本体", "warn", "本体 jar 缺失，启动时将自动下载（首次启动多等一会）"));
+
+        // 3) natives：启动时解压，缺失不致命
+        out.add(Files.isDirectory(vdir.resolve("natives"))
+                ? new Preflight("natives", "ok", "已解压")
+                : new Preflight("natives", "warn", "尚未解压，启动时自动处理"));
+
+        // 4) Java：复用启动拦截的同一口径（版本定义读不到时该方法返回 ok，由第 1 项负责报）
+        JavaCheck jc = checkJavaForLaunch(id, presetJavaPath);
+        out.add(jc.ok()
+                ? new Preflight("Java 环境", "ok", "满足该版本要求")
+                : new Preflight("Java 环境", "fail", jc.message().replace('\n', ' ')));
+
+        // 5) 磁盘空间（游戏目录所在卷）
+        try {
+            long free = Files.getFileStore(gameDir).getUsableSpace();
+            if (free < 500L * 1024 * 1024)
+                out.add(new Preflight("磁盘空间", "fail",
+                        "剩余不足 500MB（" + free / 1048576 + "MB），下载与存档都会失败"));
+            else if (free < 2L * 1024 * 1024 * 1024)
+                out.add(new Preflight("磁盘空间", "warn",
+                        "剩余仅 " + free / 1048576 + "MB，安装整合包/大版本可能不够"));
+            else
+                out.add(new Preflight("磁盘空间", "ok", "剩余 " + (free >> 30) + "GB"));
+        } catch (Exception ignored) { }
+
+        // 6) 显式 -Xmx 是否超过物理内存（堆超过物理内存必被系统卡死/杀掉）
+        try {
+            long phys = ((com.sun.management.OperatingSystemMXBean)
+                    java.lang.management.ManagementFactory.getOperatingSystemMXBean())
+                    .getTotalPhysicalMemorySize();
+            long xmx = parseXmxMb(jvmArgsText);
+            if (xmx > 0 && phys > 0 && xmx * 1024L * 1024L > phys)
+                out.add(new Preflight("内存设置", "warn",
+                        "-Xmx " + xmx + "MB 超过物理内存 " + (phys >> 20) + "MB，游戏可能被系统卡死"));
+            else if (xmx > 0)
+                out.add(new Preflight("内存设置", "ok", "-Xmx " + xmx + "MB"));
+            else
+                out.add(new Preflight("内存设置", "ok", "由启动器内存策略管理"));
+        } catch (Exception ignored) { }
+        return out;
     }
 
-    private static void deleteRecursive(Path dir) {
-        if (dir == null || !Files.exists(dir)) return;
-        try (var s = Files.walk(dir)) {
-            s.sorted(Comparator.reverseOrder()).forEach(p -> {
-                try { Files.delete(p); } catch (IOException ignored) { }
-            });
-        } catch (IOException ignored) { }
+    /** 从 JVM 参数串提取 -Xmx（换算 MB），没有显式设置返回 0 */
+    private static long parseXmxMb(String args) {
+        if (args == null) return 0;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("-Xmx(\\d+)([kKmMgG]?)").matcher(args);
+        if (!m.find()) return 0;
+        try {
+            long v = Long.parseLong(m.group(1));
+            return switch (Character.toLowerCase(m.group(2).isEmpty() ? 'm' : m.group(2).charAt(0))) {
+                case 'k' -> v / 1024;
+                case 'g' -> v * 1024;
+                default -> v;
+            };
+        } catch (NumberFormatException e) { return 0; }
     }
 
     /* ============ 崩溃辅助 ============ */

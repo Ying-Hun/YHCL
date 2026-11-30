@@ -9,6 +9,7 @@ import javafx.animation.AnimationTimer;
 import javafx.animation.FadeTransition;
 import javafx.animation.Interpolator;
 import javafx.animation.KeyFrame;
+import javafx.animation.KeyValue;
 import javafx.animation.ParallelTransition;
 import javafx.animation.PauseTransition;
 import javafx.animation.ScaleTransition;
@@ -190,9 +191,11 @@ public final class App extends Application {
     /* ---- 联机（陶瓦 Terracotta）页 ---- */
     private VBox terraPage;
     private Label terraStatusLb;
-    private Button terraToggleBtn, terraOpenBtn;
+    private Button terraToggleBtn, terraOpenBtn, terraDlDetailBtn;
     private Process terraProc;
     private volatile String terraUrl;
+    private boolean terraDownloading;
+    private boolean terraPendingLaunch;
 
     /* ---- 联机（VoxLink Mod）页 ---- */
     private VBox voxPage;
@@ -717,6 +720,7 @@ public final class App extends Application {
 
         loadConfig();
         detectLocalGameDir();
+        ensureJavaOnFirstRun();
         refreshInstalled();
         showPage(homePage, "首页");
         log("YHCL 已启动。游戏目录：" + mc.gameDir);
@@ -1412,6 +1416,7 @@ public final class App extends Application {
 
             boolean isMod = n.getStyleClass().contains("mod-cell-card");
 
+            // .rail 外层方形卡片恢复玻璃（药丸动效已回退）
             if ((isRail || isCard || isMod) && n instanceof Region r && n.isVisible()) {
 
                 // 尺寸取整到像素：布局浮点抖动（如 673.33↔674.0）会让每帧都"变了尺寸"，
@@ -1732,15 +1737,20 @@ public final class App extends Application {
         double h = eff.getHue();
         boolean dark = lum < 0.5;
         double ah = (38 + ((((h - 38) % 360 + 540) % 360 - 180) * 0.35) + 360) % 360;
+        // 文字实际压在哪层底色上：玻璃卡 ≈ 壁纸叠 14% 白，卡内控件再叠 14% 白（同 drawGlassPanel / CSS）
+        Color card = eff.interpolate(Color.WHITE, 0.14);
+        Color ctrl = card.interpolate(Color.WHITE, 0.14);
+        // 强调色同时出现在裸底与卡片/控件上，取“更难读”的一侧做基准（深底取更亮、浅底取更暗）
+        Color accentBg = dark ? ctrl : eff;
         String[] v = new String[18];
         // ① 裸壁纸底文字：与壁纸明暗完全相反（黑底白字、白底黑字），近无色保干净
-        v[0] = hex(Color.hsb(h, 0.06, dark ? 0.98 : 0.07));
-        v[1] = hex(Color.hsb(h, 0.09, dark ? 0.86 : 0.20));
-        v[2] = hex(Color.hsb(h, 0.12, dark ? 0.72 : 0.34));
+        v[0] = readableOn(eff, Color.hsb(h, 0.06, dark ? 0.98 : 0.07), 7.0);
+        v[1] = readableOn(eff, Color.hsb(h, 0.09, dark ? 0.86 : 0.20), 4.5);
+        v[2] = readableOn(eff, Color.hsb(h, 0.12, dark ? 0.72 : 0.34), 3.0);
         // ② 玻璃卡片面文字：玻璃提亮后反转，带一丝壁纸色相，与裸底字分色
-        v[3] = hex(Color.hsb(h, dark ? 0.18 : 0.28, dark ? 0.94 : 0.14));
-        v[4] = hex(Color.hsb(h, dark ? 0.15 : 0.22, dark ? 0.82 : 0.30));
-        v[5] = hex(Color.hsb(h, dark ? 0.12 : 0.18, dark ? 0.68 : 0.44));
+        v[3] = readableOn(card, Color.hsb(h, dark ? 0.18 : 0.28, dark ? 0.94 : 0.14), 7.0);
+        v[4] = readableOn(card, Color.hsb(h, dark ? 0.15 : 0.22, dark ? 0.82 : 0.30), 4.5);
+        v[5] = readableOn(card, Color.hsb(h, dark ? 0.12 : 0.18, dark ? 0.68 : 0.44), 3.0);
         // ③ 浅色控件面（白底条）：恒深字，色相/饱和随壁纸主色 → 每张壁纸深字颜色不同
         v[6] = hex(Color.hsb(h, 0.42, 0.22));
         v[7] = hex(Color.hsb(h, 0.32, 0.34));
@@ -1749,20 +1759,52 @@ public final class App extends Application {
         v[9] = hex(Color.hsb(h, 0.50, 0.26));
         v[10] = hex(Color.hsb(h, 0.38, 0.32));
         v[11] = hex(Color.hsb(h, 0.72, 0.30));
-        // ⑤ 强调/警告：高饱和独立色系
-        v[12] = hex(Color.hsb((h + 18) % 360, dark ? 0.85 : 0.92, dark ? 0.95 : 0.28));
-        v[13] = hex(Color.hsb((h + 18) % 360, dark ? 0.92 : 1.00, dark ? 0.88 : 0.20));
-        v[14] = hex(Color.hsb(ah, dark ? 0.95 : 1.00, dark ? 0.98 : 0.42));
+        // ⑤ 强调/警告：高饱和独立色系（色相与壁纸接近时按对比度自动提亮/压暗，避免同色系看不清）
+        v[12] = readableOn(accentBg, Color.hsb((h + 18) % 360, dark ? 0.85 : 0.92, dark ? 0.95 : 0.28), 4.5);
+        v[13] = readableOn(accentBg, Color.hsb((h + 18) % 360, dark ? 0.92 : 1.00, dark ? 0.88 : 0.20), 4.5);
+        v[14] = readableOn(accentBg, Color.hsb(ah, dark ? 0.95 : 1.00, dark ? 0.98 : 0.42), 4.5);
         // ⑥ 日志深底（恒亮字）/ 提示灰 / 卡片强调
-        v[15] = hex(Color.hsb(h, 0.15, dark ? 0.88 : 0.62));
-        v[16] = hex(Color.hsb(h, 0.12, dark ? 0.72 : 0.52));
-        v[17] = hex(Color.hsb((h + 18) % 360, dark ? 0.88 : 0.95, dark ? 0.92 : 0.32));
+        v[15] = readableOn(eff, Color.hsb(h, 0.15, dark ? 0.88 : 0.62), 4.5);
+        v[16] = readableOn(card, Color.hsb(h, 0.12, dark ? 0.72 : 0.52), 3.0);
+        v[17] = readableOn(accentBg, Color.hsb((h + 18) % 360, dark ? 0.88 : 0.95, dark ? 0.92 : 0.32), 4.5);
         return v;
     }
 
     private static String hex(Color c) {
         return String.format(java.util.Locale.ROOT, "#%02X%02X%02X",
                 (int) Math.round(c.getRed() * 255), (int) Math.round(c.getGreen() * 255), (int) Math.round(c.getBlue() * 255));
+    }
+
+    /** sRGB 分量线性化（WCAG 相对亮度） */
+    private static double lin(double v) {
+        return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+    }
+
+    /** WCAG 相对亮度 0~1 */
+    private static double relLum(Color c) {
+        return 0.2126 * lin(c.getRed()) + 0.7152 * lin(c.getGreen()) + 0.0722 * lin(c.getBlue());
+    }
+
+    /** 两色对比度 1~21 */
+    private static double contrast(Color a, Color b) {
+        double la = relLum(a), lb = relLum(b);
+        return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+    }
+
+    /**
+     * 保证文字在底色上看得清：候选色对比度不足时就保持色相向白/黑逐步混合
+     * （深底混白、浅底混黑），直到达到目标对比度，避免与背景同色系时“蓝底蓝字”。
+     */
+    private static String readableOn(Color bg, Color fg, double minRatio) {
+        Color target = relLum(bg) < 0.5 ? Color.WHITE : Color.BLACK;
+        Color c = fg;
+        for (double t = 0; t < 1.0 && contrast(c, bg) < minRatio; t += 0.06) {
+            c = fg.interpolate(target, Math.min(1, t + 0.06));
+        }
+        if (contrast(c, bg) < minRatio) {   // 极端中灰底：取对比更高的一侧兜底
+            c = contrast(Color.WHITE, bg) >= contrast(Color.BLACK, bg) ? Color.WHITE : Color.BLACK;
+        }
+        return hex(c);
     }
 
     /** 主题变量串：rootPane.setStyle 整套覆写，全场景文字（含动态 cell）随主打色系切换 */
@@ -2103,7 +2145,7 @@ public final class App extends Application {
 
         Region spacer = new Region();
         VBox.setVgrow(spacer, Priority.ALWAYS);
-        Label ver = new Label("v0.1.2beta");
+        Label ver = new Label("v0.1.3beta");
         ver.getStyleClass().addAll("muted-2", "small");
 
         Region gap = new Region();
@@ -2155,6 +2197,7 @@ public final class App extends Application {
         syncRail(page);
         applyAdaptiveTextColors();   // 新页面背景上的文字跟随背景配色
         if (page == settingsPage) updateGlMemLabels();
+        if (page == terraPage) ensureTerraTool();   // 点开陶瓦模块即开始下载工具
         if (page == downloadPage) { refreshDownload(); hideBall(); }
         else if (mc.monitor.running()) showBall();   // 离开详情页时若下载仍在进行，重新弹出悬浮球
         syncDlTicker();
@@ -5363,6 +5406,7 @@ public final class App extends Application {
         Label dlTip = new Label("下载");
         dlTip.getStyleClass().add("bold");
         String[] srcOpts = {
+                "智能测速（自动选最快，推荐）",
                 "优先使用官方源，在加载缓慢时换用镜像源",
                 "优先使用镜像源，在加载缓慢时换用官方源",
                 "仅使用官方源",
@@ -5380,6 +5424,30 @@ public final class App extends Application {
             mc.fileSourceMode = srcModeOf(b);
             saveConfig();
         });
+
+        // 源下拉 + 立即测速：现场对比官方/镜像速度并写入测速缓存
+        Button srcTestBtn = new Button("立即测速");
+        srcTestBtn.getStyleClass().add("ghost-btn");
+        srcTestBtn.setOnAction(e -> {
+            srcTestBtn.setDisable(true);
+            srcTestBtn.setText("测速中…");
+            pool.submit(() -> {
+                String r;
+                try {
+                    r = mc.speedTestReport();
+                } catch (Exception ex) {
+                    r = "测速失败：" + ex.getMessage();
+                }
+                final String msg = r;   // 单赋值点中转：r 在 try/catch 各赋值一次，不能被 lambda 捕获
+                Platform.runLater(() -> {
+                    alert("下载源测速", msg);
+                    srcTestBtn.setText("立即测速");
+                    srcTestBtn.setDisable(false);
+                });
+            });
+        });
+        HBox fileSrcRow = new HBox(10, fileSrcBox, srcTestBtn);
+        HBox.setHgrow(fileSrcBox, Priority.ALWAYS);
 
         Label metaSrcLb = new Label("版本列表源");
         metaSrcLb.getStyleClass().add("muted");
@@ -5448,7 +5516,7 @@ public final class App extends Application {
         dlCol2.setHgrow(Priority.ALWAYS);
         dlCol2.setFillWidth(true);
         dlGrid.getColumnConstraints().addAll(dlCol1, dlCol2);
-        dlGrid.addRow(0, fileSrcLb, fileSrcBox);
+        dlGrid.addRow(0, fileSrcLb, fileSrcRow);
         dlGrid.addRow(1, metaSrcLb, metaSrcBox);
         dlGrid.addRow(2, threadLb, threadRow);
         dlGrid.addRow(3, speedLb, speedRow);
@@ -5750,6 +5818,7 @@ public final class App extends Application {
     /** 源选择模式 → 下拉框文案 */
     private static String srcModeText(String mode) {
         return switch (mode) {
+            case "auto" -> "智能测速（自动选最快，推荐）";
             case "mirror_first" -> "优先使用镜像源，在加载缓慢时换用官方源";
             case "official_only" -> "仅使用官方源";
             case "mirror_only" -> "仅使用镜像源";
@@ -5760,6 +5829,7 @@ public final class App extends Application {
     /** 下拉框文案 → 源选择模式 */
     private static String srcModeOf(String text) {
         return switch (text) {
+            case "智能测速（自动选最快，推荐）" -> "auto";
             case "优先使用镜像源，在加载缓慢时换用官方源" -> "mirror_first";
             case "仅使用官方源" -> "official_only";
             case "仅使用镜像源" -> "mirror_only";
@@ -5769,7 +5839,7 @@ public final class App extends Application {
 
         /** 旧配置迁移：没有独立的源选择字段时，默认镜像优先（官方源国内直连太慢） */
     private static String normSrcMode(String saved, boolean legacyUseMirror) {
-        if ("official_first".equals(saved) || "mirror_first".equals(saved)
+        if ("auto".equals(saved) || "official_first".equals(saved) || "mirror_first".equals(saved)
                 || "official_only".equals(saved) || "mirror_only".equals(saved)) return saved;
         return "mirror_first";
     }
@@ -5870,7 +5940,74 @@ public final class App extends Application {
                 log("打开目录失败：" + ex.getMessage());
             }
         }));
-        HBox bar = new HBox(10, clear, openDir);
+        Button diagBtn = new Button("崩溃一键诊断");
+        diagBtn.getStyleClass().add("ghost-btn");
+        diagBtn.setOnAction(e -> {
+            diagBtn.setDisable(true);
+            pool.submit(() -> {
+                try {
+                    CrashDiagnosis.Result r =
+                            CrashDiagnosis.diagnose(mc.gameDir, mc.findLatestCrashReport(null));
+                    StringBuilder sb = new StringBuilder();
+                    if (!r.source().isEmpty()) sb.append("诊断依据：").append(r.source()).append("\n\n");
+                    for (CrashDiagnosis.Finding f : r.findings()) {
+                        sb.append(f.icon()).append(" ").append(f.cause()).append("\n");
+                        if (f.advice() != null) sb.append("   💡 ").append(f.advice()).append("\n\n");
+                    }
+                    String msg = sb.toString().strip();
+                    Platform.runLater(() -> {
+                        log("崩溃一键诊断：\n" + msg);
+                        alert("崩溃一键诊断", msg);
+                        diagBtn.setDisable(false);
+                    });
+                } catch (Exception ex) {
+                    Platform.runLater(() -> {
+                        log("诊断失败：" + ex.getMessage());
+                        diagBtn.setDisable(false);
+                    });
+                }
+            });
+        });
+        // 环境体检：对当前选中版本跑启动前体检，全量报告（含正常项）弹窗展示
+        Button preBtn = new Button("环境体检");
+        preBtn.getStyleClass().add("ghost-btn");
+        preBtn.setOnAction(e -> {
+            String vid = installedVerBox.getValue();
+            if (vid == null || vid.isBlank()) {
+                alert("环境体检", "请先在「版本」页选择一个游戏版本。");
+                return;
+            }
+            VerSetting vs = verSettings.containsKey(vid) ? verSettings.get(vid) : new VerSetting();
+            preBtn.setDisable(true);
+            preBtn.setText("体检中…");
+            pool.submit(() -> {
+                List<MinecraftService.Preflight> pf = mc.preflight(vid, vs.javaPath,
+                        vs.jvmArgs.isBlank() ? mc.jvmArgs : vs.jvmArgs);
+                StringBuilder sb = new StringBuilder("体检版本：").append(vid).append("\n\n");
+                int ok = 0, warn = 0, fail = 0;
+                for (MinecraftService.Preflight p : pf) {
+                    String ic = switch (p.level()) {
+                        case "ok" -> "✅";
+                        case "warn" -> "⚠️";
+                        default -> "❌";
+                    };
+                    sb.append(ic).append(" ").append(p.name()).append("：").append(p.detail()).append("\n");
+                    if ("ok".equals(p.level())) ok++;
+                    else if ("warn".equals(p.level())) warn++;
+                    else fail++;
+                }
+                sb.append("\n共 ").append(ok).append(" 项正常、").append(warn)
+                        .append(" 项提醒、").append(fail).append(" 项障碍");
+                String msg = sb.toString();
+                Platform.runLater(() -> {
+                    log("环境体检（" + vid + "）：\n" + msg);
+                    alert("环境体检", msg);
+                    preBtn.setText("环境体检");
+                    preBtn.setDisable(false);
+                });
+            });
+        });
+        HBox bar = new HBox(10, clear, openDir, diagBtn, preBtn);
         bar.setAlignment(Pos.CENTER_LEFT);
 
         logArea = new TextArea();
@@ -6366,6 +6503,44 @@ public final class App extends Application {
         }
         saveConfig();
 
+        // 进游戏前检查 Java：没有满足要求的 Java 就弹窗报错并阻止启动（不再自动下载 JDK）
+        MinecraftService.JavaCheck jc = mc.checkJavaForLaunch(id, vs.javaPath);
+        if (!jc.ok()) {
+            statusLabel.setText("缺少可用的 Java，已阻止启动");
+            log("启动已阻止：本机没有满足该版本要求的 Java。");
+            // 缓存里可能是上次扫描的 #empty：清掉，用户装好 Java 后再点「启动游戏」会重新扫盘
+            JavaLocator.clearCache();
+            showJavaMissingDialog("无法启动游戏：缺少 Java", jc.message(), jc.requiredMajor());
+            return;
+        }
+
+        // 启动前环境体检：致命项弹窗确认，提醒项记日志（体检只做本地 stat，毫秒级）
+        List<MinecraftService.Preflight> pf = mc.preflight(id, vs.javaPath,
+                vs.jvmArgs.isBlank() ? mc.jvmArgs : vs.jvmArgs);
+        StringBuilder pfWarn = new StringBuilder();
+        StringBuilder pfFail = new StringBuilder();
+        for (MinecraftService.Preflight p : pf) {
+            if ("fail".equals(p.level()))
+                pfFail.append("❌ ").append(p.name()).append("：").append(p.detail()).append("\n");
+            else if ("warn".equals(p.level()))
+                pfWarn.append("⚠️ ").append(p.name()).append("：").append(p.detail()).append("\n");
+        }
+        if (!pfWarn.isEmpty()) log("启动前体检提醒：\n" + pfWarn.toString().strip());
+        if (!pfFail.isEmpty()) {
+            Alert c = new Alert(Alert.AlertType.CONFIRMATION);
+            c.setTitle("启动前体检");
+            c.setHeaderText("发现启动障碍，建议先修复再启动");
+            c.setContentText(pfFail.toString().strip()
+                    + "\n\n点「确定」强行尝试启动（大概率失败），点「取消」放弃本次启动。");
+            var r = c.showAndWait();
+            if (r.isEmpty() || r.get() != javafx.scene.control.ButtonType.OK) {
+                statusLabel.setText("启动已取消（体检发现启动障碍）");
+                log("启动已取消：体检发现致命问题，未强行启动。");
+                return;
+            }
+            log("体检发现致命问题，已选择强行启动。");
+        }
+
         launchBtn.setDisable(true);
         launchProg.setProgress(0);
         statusLabel.setText("正在准备启动…");
@@ -6832,6 +7007,103 @@ public final class App extends Application {
         });
     }
 
+    /**
+     * 首次启动的 Java 初始化（只在 java.cache 缓存文件不存在时真正扫盘）：
+     * 1) 有缓存 → 直接读缓存里的 Java，不扫描；
+     * 2) 无缓存（首次启动）→ 全盘扫描一次并把结果写进 YHCL\java.cache；
+     * 3) 首扫一个 Java 都没有 → 弹窗提醒安装（不自动下载），点击按钮用浏览器打开 Java 官网。
+     * 之后每次启动都只读缓存，不再扫描系统。
+     */
+    private void ensureJavaOnFirstRun() {
+        pool.submit(() -> {
+            try {
+                List<JavaLocator.JavaInfo> found = JavaLocator.scan();   // 首次=全盘扫+落盘；以后=读缓存
+                if (!found.isEmpty()) return;
+                log("未在电脑上找到任何 Java，请按弹窗提示前往官网安装。");
+                // 清掉 #empty 缓存：用户装好 Java 后下次启动会重新扫盘（否则缓存会一直返回空）
+                JavaLocator.clearCache();
+                Platform.runLater(() -> showJavaMissingDialog("未检测到 Java",
+                        "启动器需要电脑上安装 Java 21 或更高版本才能运行和启动游戏。\n"
+                                + "请点击下方按钮前往 Java 官方网站下载安装，安装完成后重新打开启动器。", 21));
+            } catch (Exception e) {
+                log("Java 初始化失败：" + e.getMessage());
+            }
+        });
+    }
+
+    /**
+     * Java 缺失提示弹窗（与启动器同一套浅色玻璃 + 青绿按钮风格）：
+     * 不提供任何需要复制的网址，点按钮直接用系统浏览器打开官方下载页。
+     */
+    private void showJavaMissingDialog(String title, String message, int requiredMajor) {
+        if (!Platform.isFxApplicationThread()) {
+            Platform.runLater(() -> showJavaMissingDialog(title, message, requiredMajor));
+            return;
+        }
+        Stage st = new Stage();
+        st.initModality(Modality.APPLICATION_MODAL);
+        st.initOwner(rootPane.getScene().getWindow());
+        st.setTitle(title);
+        st.setResizable(false);
+
+        Label badge = new Label("!");
+        badge.setStyle("-fx-background-color: linear-gradient(from 0% 0% to 100% 100%, #2dd4bf, #0d9488);"
+                + " -fx-background-radius: 16; -fx-text-fill: white; -fx-font-size: 20px;"
+                + " -fx-font-weight: 900; -fx-min-width: 36; -fx-min-height: 36; -fx-alignment: center;");
+
+        Label head = new Label(title);
+        head.getStyleClass().add("h2");
+        Label sub = new Label("安装完成后重新打开启动器即可");
+        sub.getStyleClass().addAll("small", "muted");
+        VBox headBox = new VBox(3, head, sub);
+        HBox header = new HBox(12, badge, headBox);
+        header.setAlignment(Pos.CENTER_LEFT);
+
+        Label tip = new Label(message);
+        tip.getStyleClass().add("muted");
+        tip.setWrapText(true);
+        tip.setMaxWidth(430);
+
+        Label note = new Label("点击「打开官网下载」会用浏览器打开 Eclipse Adoptium 官方网站"
+                + "（Temurin 是官方 OpenJDK 发行版）。");
+        note.getStyleClass().addAll("small", "muted");
+        note.setWrapText(true);
+        note.setMaxWidth(430);
+
+        Button open = new Button("打开官网下载");
+        open.getStyleClass().add("accent-btn");
+        open.setOnAction(e -> openJavaOfficial(requiredMajor));
+        Button close = new Button("我知道了");
+        close.getStyleClass().add("ghost-btn");
+        close.setOnAction(e -> st.close());
+        HBox btns = new HBox(10, open, close);
+        btns.setAlignment(Pos.CENTER_RIGHT);
+
+        VBox box = new VBox(16, header, tip, note, btns);
+        box.setPadding(new Insets(26));
+        box.setPrefWidth(490);
+
+        Scene scene = new Scene(box);
+        scene.setFill(Color.web("#f4fbfa"));
+        var css = getClass().getResource(DARKSLATE_CSS);
+        if (css != null) scene.getStylesheets().add(css.toExternalForm());
+        st.setScene(scene);
+        st.show();
+    }
+
+    /** 用系统浏览器打开 Java 官方下载页（Eclipse Adoptium / Temurin） */
+    private void openJavaOfficial(int requiredMajor) {
+        int v = requiredMajor > 0 ? requiredMajor : 21;
+        String url = "https://adoptium.net/temurin/releases/?version=" + v;
+        try {
+            Desktop.getDesktop().browse(URI.create(url));
+            log("已在浏览器打开 Java 官方下载页：" + url);
+        } catch (Exception ex) {
+            log("无法自动打开浏览器，请手动访问 " + url);
+            showToast("无法自动打开浏览器", true);
+        }
+    }
+
     /* ==================== 杂项 ==================== */
         private void onDeleteVersion(String id) {
         if (id == null || id.isBlank()) { statusLabel.setText("没有可删除的版本"); return; }
@@ -7109,14 +7381,14 @@ public final class App extends Application {
     }
 
     private VBox buildFrp() {
-        HBox head = frpSubHead("樱花联机（SakuraFrp）", "使用 SakuraFrp frpc 客户端实现 Minecraft 局域网联机穿透");
+        HBox head = frpSubHead("樱花联机（SakuraFrp）",
+                "使用 SakuraFrp frpc 客户端实现 Minecraft 局域网联机穿透");
 
         frpStatusLabel = new Label("状态：未运行");
         frpStatusLabel.getStyleClass().addAll("muted", "small");
 
-        // 内置 frpc（随安装包解压到 YHCL\tools\frpc）：自动关联；缺失时从安装包资源重新释放（杀软删除可自愈）
+        // 内置 frpc（jar 资源）：已释放则自动关联；缺失时在「启动穿透」时按需释放（不占非联机用户的磁盘）
         Path builtinFrpc = builtinFrpcPath();
-        if (!Files.isRegularFile(builtinFrpc)) releaseBuiltinFrpc();
         if (!frp.frpcReady() && Files.isRegularFile(builtinFrpc)) frp.setFrpcPath(builtinFrpc);
 
         /* ---- 访问密钥 ---- */
@@ -7199,12 +7471,12 @@ public final class App extends Application {
         return panel;
     }
 
-    /** 内置 frpc 路径：exe 同级 YHCL\tools\frpc\frpc.exe（随安装包解压，免手动下载） */
+    /** 内置 frpc 路径：exe 同级 YHCL\tools\frpc\frpc.exe（随安装包预装，按需释放，免手动下载） */
     private static Path builtinFrpcPath() {
         return Launcher.appDir().resolve("tools").resolve("frpc").resolve("frpc.exe");
     }
 
-    /** 从安装包资源（yhcl.jar 内 frpc.exe）重新释放内置 frpc：杀软删除后可自愈 */
+    /** 从安装包资源（yhcl.jar 内 frpc.exe）释放内置 frpc：杀软删除后可自愈 */
     private static boolean releaseBuiltinFrpc() {
         Path dest = builtinFrpcPath();
         try {
@@ -7220,6 +7492,17 @@ public final class App extends Application {
         }
     }
 
+    /** 工具自动下载失败：打开官方下载页，并告知手动放置的位置 */
+    private void showToolDownloadFailed(String tool, String page, String hint) {
+        try {
+            Desktop.getDesktop().browse(URI.create(page));
+        } catch (Exception ex) {
+            System.out.println("打开下载页失败：" + ex.getMessage());
+        }
+        alert(tool + "自动下载失败", "可能是网络受限或下载源暂时不可用。\n\n" + hint
+                + "\n\n已为你打开官方下载页，也可稍后重试。");
+    }
+
     /** 杀毒软件拦截 frpc 时的修复弹窗：提权加排除项 + 重新释放 frpc */
     private void showFrpcFixDialog(String reason) {
         Stage st = new Stage();
@@ -7230,7 +7513,7 @@ public final class App extends Application {
 
         Label tip = new Label(reason + "\n\nWindows Defender 等杀毒软件常把樱花 frpc（内网穿透工具）"
                 + "误判为风险程序，拦截运行或直接删除文件。\n\n一键修复会请求管理员授权：把 YHCL\\tools\\frpc "
-                + "加入杀毒软件排除项，然后重新释放内置的 frpc 文件。请在弹出的 UAC 窗口点「是」。");
+                + "加入杀毒软件排除项，并重新释放内置的 frpc 文件。请在弹出的 UAC 窗口点「是」。");
         tip.getStyleClass().add("muted");
         tip.setWrapText(true);
 
@@ -7500,7 +7783,7 @@ public final class App extends Application {
         HBox head = frpSubHead("陶瓦联机（Terracotta）", "开源 P2P 联机工具，房间码机制，与 HMCL / PCL-CE / FMCL 等启动器互通");
 
         /* ---- 启动控制 ---- */
-        Label ctrlTip = new Label("陶瓦工具");
+        Label ctrlTip = new Label("陶瓦工具（进入本页自动下载约 8MB，存于 tools\\terracotta）");
         ctrlTip.getStyleClass().add("muted");
         terraStatusLb = new Label("未启动");
         terraStatusLb.getStyleClass().addAll("muted", "small");
@@ -7512,7 +7795,15 @@ public final class App extends Application {
         terraOpenBtn.getStyleClass().add("ghost-btn");
         terraOpenBtn.setDisable(true);
         terraOpenBtn.setOnAction(e -> openTerraUrl());
-        HBox ctrlRow = new HBox(10, terraToggleBtn, terraOpenBtn);
+        terraDlDetailBtn = new Button("下载详情");
+        terraDlDetailBtn.getStyleClass().add("ghost-btn");
+        terraDlDetailBtn.setVisible(false);
+        terraDlDetailBtn.setManaged(false);
+        terraDlDetailBtn.setOnAction(e -> {
+            showPage(downloadPage, "下载详情");
+            refreshDownload();
+        });
+        HBox ctrlRow = new HBox(10, terraToggleBtn, terraOpenBtn, terraDlDetailBtn);
         ctrlRow.setAlignment(Pos.CENTER_LEFT);
         VBox ctrlCard = new VBox(10, ctrlTip, terraStatusLb, ctrlRow);
         ctrlCard.getStyleClass().add("card");
@@ -7539,9 +7830,98 @@ public final class App extends Application {
         return panel;
     }
 
-    /** 内置陶瓦工具路径（随安装包解压到 YHCL\tools\terracotta） */
+    /** 陶瓦工具路径：YHCL\tools\terracotta\terracotta.exe（首次进入本页时自动下载，不随安装包分发） */
     private static Path builtinTerraPath() {
         return Launcher.appDir().resolve("tools").resolve("terracotta").resolve("terracotta.exe");
+    }
+
+    /** 进入陶瓦页时确保工具就绪：缺失则立即开始下载（带下载详情页） */
+    private void ensureTerraTool() {
+        Path exe = builtinTerraPath();
+        if (Files.isRegularFile(exe)) {
+            if (!terraDownloading && (terraProc == null || !terraProc.isAlive())) {
+                terraStatusLb.setText("陶瓦工具已就绪");
+            }
+            return;
+        }
+        if (terraDownloading) return;
+        if (mc.monitor.running()) {
+            terraStatusLb.setText("其他下载任务进行中，稍后再进入本页会自动下载陶瓦工具");
+            return;
+        }
+        startTerraDownload(false);
+    }
+
+    /** 下载陶瓦工具，进度显示在「下载详情」页；launchAfter=true 时完成后自动启动 */
+    private void startTerraDownload(boolean launchAfter) {
+        if (terraDownloading) {
+            terraPendingLaunch |= launchAfter;
+            return;
+        }
+        Path dir = builtinTerraPath().getParent();
+        Path archive = dir.resolve("terracotta-download.tar.gz");
+        terraDownloading = true;
+        terraPendingLaunch = launchAfter;
+        terraToggleBtn.setDisable(true);
+        terraStatusLb.setText("正在下载陶瓦联机工具（约 8MB）…");
+        terraDlDetailBtn.setVisible(true);
+        terraDlDetailBtn.setManaged(true);
+
+        onDownloadStart("准备陶瓦联机工具");
+        final int item = mc.monitor.addBatch(List.of("terracotta.exe（约 8MB）"));
+        mc.monitor.markDownloading(item);
+        mc.monitor.setPhase(MinecraftService.Phase.DOWNLOAD, "正在从 Gitee 镜像下载陶瓦联机工具…");
+        mc.monitor.registerDownloaded(archive);
+
+        pool.submit(() -> {
+            String err = null;
+            try {
+                ToolDownloader.downloadTerra(dir, new ToolDownloader.Progress() {
+                    @Override public void begin(long total) {
+                        if (total > 0) mc.monitor.noteItemSize(archive, total);
+                    }
+                    @Override public void advance(long bytes) throws IOException {
+                        mc.monitor.gate();
+                        mc.monitor.setItemBytes(archive, bytes);
+                    }
+                });
+                mc.monitor.setPhase(MinecraftService.Phase.INSTALL, "正在解压陶瓦联机工具…");
+            } catch (Exception ex) {
+                err = ex.getMessage() == null ? ex.toString() : ex.getMessage();
+            }
+            final String fErr = err;
+            Platform.runLater(() -> {
+                terraDownloading = false;
+                terraToggleBtn.setDisable(false);
+                terraDlDetailBtn.setVisible(false);
+                terraDlDetailBtn.setManaged(false);
+                Path exe = builtinTerraPath();
+                if (fErr == null) {
+                    // 字节进度已按安装包计过（解压后 exe 更大），传 null 避免重复计入
+                    mc.monitor.markDone(item, null);
+                    mc.monitor.finishOk();
+                    onDownloadEnd();
+                    terraStatusLb.setText("陶瓦工具已就绪");
+                    if (terraPendingLaunch) {
+                        terraPendingLaunch = false;
+                        launchTerra(exe);
+                    }
+                } else {
+                    boolean cancelled = mc.monitor.cancelRequested();
+                    mc.monitor.markFailed(item, cancelled ? "已取消" : fErr);
+                    mc.monitor.finishFail(cancelled ? "已取消" : fErr);
+                    onDownloadEnd();
+                    terraStatusLb.setText(cancelled
+                            ? "下载已取消，重新进入本页可重试"
+                            : "陶瓦工具下载失败：" + fErr);
+                    if (!cancelled) {
+                        showToolDownloadFailed("陶瓦工具", ToolDownloader.TERRA_DOWNLOAD_PAGE,
+                                "手动下载后解压，把其中的 exe 改名为 terracotta.exe、DLL 保留为 VCRUNTIME140.DLL，一起放到：\n"
+                                        + exe.getParent());
+                    }
+                }
+            });
+        });
     }
 
     /** 启动/停止陶瓦工具 */
@@ -7556,9 +7936,15 @@ public final class App extends Application {
         }
         Path exe = builtinTerraPath();
         if (!Files.isRegularFile(exe)) {
-            showToast("未找到内置陶瓦工具（YHCL\\tools\\terracotta\\terracotta.exe），请重新安装启动器", true);
+            // 工具还没下好：确保下载，完成后自动启动
+            startTerraDownload(true);
             return;
         }
+        launchTerra(exe);
+    }
+
+    /** 实际拉起陶瓦进程（工具已就绪） */
+    private void launchTerra(Path exe) {
         terraToggleBtn.setDisable(true);
         terraStatusLb.setText("正在启动…");
         pool.submit(() -> {
@@ -7799,18 +8185,7 @@ public final class App extends Application {
             showToast("已停止 frpc", false);
             return;
         }
-        // 先检查 frpc 是否就绪：缺失时尝试从安装包资源重新释放，仍不可用则走一键修复
-        if (!frp.frpcReady()) {
-            Path builtinFrpc = builtinFrpcPath();
-            if (!Files.isRegularFile(builtinFrpc)) releaseBuiltinFrpc();
-            if (Files.isRegularFile(builtinFrpc)) frp.setFrpcPath(builtinFrpc);
-        }
-        if (!frp.frpcReady()) {
-            showFrpcFixDialog("未找到内置 frpc 文件（YHCL\\tools\\frpc\\frpc.exe），可能已被杀毒软件删除。");
-            refreshFrpUi();
-            return;
-        }
-        // 验证输入
+        // 先验证输入，避免为了错误配置去下载 14MB 的 frpc
         String key = frpAccessKeyPw.getText() == null ? "" : frpAccessKeyPw.getText().trim();
         if (key.isEmpty()) {
             alert("缺少访问密钥", "请先在 SakuraFrp 管理面板复制您的访问密钥并粘贴到输入框。");
@@ -7822,6 +8197,22 @@ public final class App extends Application {
             return;
         }
 
+        // frpc 随安装包预装：缺失时释放内置副本，仍不可用则走一键修复（多为杀软删除）
+        Path builtinFrpc = builtinFrpcPath();
+        if (!frp.frpcReady() && !Files.isRegularFile(builtinFrpc)) releaseBuiltinFrpc();
+        if (!frp.frpcReady() && Files.isRegularFile(builtinFrpc)) frp.setFrpcPath(builtinFrpc);
+        if (!frp.frpcReady()) {
+            frpLog("未找到内置 frpc（YHCL\\tools\\frpc\\frpc.exe），可能已被杀毒软件删除");
+            showFrpcFixDialog("未找到内置 frpc 文件（YHCL\\tools\\frpc\\frpc.exe），可能已被杀毒软件删除。");
+            refreshFrpUi();
+            return;
+        }
+
+        startFrp(key, ids);
+    }
+
+    /** 实际启动 frpc（输入已验证、frpc 已就绪） */
+    private void startFrp(String key, List<String> ids) {
         frpToggleBtn.setDisable(true);
         refreshFrpUi();
 
@@ -7959,7 +8350,7 @@ public final class App extends Application {
         public String customBgFile = "";         // 自定义背景图路径（位于 YHCL/bg/）
         public double customBgDim = 0.35;        // 背景暗色蒙版不透明度 0~0.8
         // 设置页：下载
-        public String fileSourceMode = "";       // official_first | mirror_first | official_only | mirror_only（空 = 由 useMirror 折算）
+        public String fileSourceMode = "";       // auto | official_first | mirror_first | official_only | mirror_only（空 = 由 useMirror 折算）
         public String metaSourceMode = "";       // 版本列表源，取值同上
         public int downloadThreads = 64;         // 最大下载线程数 1~256
         public double speedLimitKb = 0;          // 全局下载速度上限 KB/s，0 = 无限制

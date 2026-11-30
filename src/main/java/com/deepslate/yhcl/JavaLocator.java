@@ -41,10 +41,54 @@ public final class JavaLocator {
     }
 
     private static List<JavaInfo> cache;
+    /** 磁盘缓存文件（appDir/java.cache）：首次全盘扫描结果落盘，之后启动直接读它不再扫系统 */
+    private static Path cacheFile;
+
+    /** 启动最早期设置缓存文件路径（Launcher.main 调用），早于任何 scan() */
+    public static synchronized void initCacheFile(Path file) {
+        cacheFile = file;
+        cache = null;
+    }
 
     public static synchronized List<JavaInfo> scan() {
         if (cache != null) return cache;
 
+        // 1) 磁盘缓存：路径逐个快速解析（读 release 文件，毫秒级），不 walk 目录、不查注册表
+        if (cacheFile != null && Files.exists(cacheFile)) {
+            try {
+                List<String> lines = Files.readAllLines(cacheFile, StandardCharsets.UTF_8);
+                if (lines.stream().anyMatch(l -> l.trim().equals("#empty"))) {
+                    // 首扫确实一个 Java 都没有：保持空结果，不重复扫盘（装新 Java 用设置页「重新扫描」）
+                    cache = new ArrayList<>();
+                    return cache;
+                }
+                List<JavaInfo> fromFile = new ArrayList<>();
+                for (String line : lines) {
+                    String s = line.trim();
+                    if (s.isEmpty() || s.startsWith("#")) continue;
+                    JavaInfo info = readRelease(Path.of(s));
+                    if (info != null && info.major > 0
+                            && fromFile.stream().noneMatch(j -> j.home.equals(info.home)))
+                        fromFile.add(info);
+                }
+                if (!fromFile.isEmpty()) {
+                    fromFile.sort(Comparator.comparingInt((JavaInfo j) -> j.major)
+                            .thenComparing(j -> j.home.toString()));
+                    cache = fromFile;
+                    return cache;
+                }
+                // 缓存里的路径全部失效（Java 被卸载/移动）→ 落到下面全盘重扫并重写缓存
+            } catch (IOException ignored) { }
+        }
+
+        // 2) 无缓存（首次启动）或缓存全失效：全盘扫描，结果写回缓存文件
+        List<JavaInfo> out = fullScan();
+        writeCacheFile(out);
+        cache = out;
+        return cache;
+    }
+
+    private static List<JavaInfo> fullScan() {
         Set<Path> homes = new LinkedHashSet<>();
 
         // 1) 当前运行 YHCL 的 JVM 自带的 Java
@@ -127,7 +171,41 @@ public final class JavaLocator {
         return cache;
     }
 
-    public static void clearCache() { cache = null; }
+    /** 清缓存（设置页「重新扫描」用）：内存 + 磁盘都清，下次 scan() 全盘重扫并重写缓存 */
+    public static synchronized void clearCache() {
+        cache = null;
+        if (cacheFile != null) {
+            try { Files.deleteIfExists(cacheFile); } catch (IOException ignored) { }
+        }
+    }
+
+    /** 把单个 Java（如首次启动自动下载的）追加进缓存：更新内存并重写缓存文件 */
+    public static synchronized void addCached(Path home) {
+        JavaInfo info = readRelease(home);
+        if (info == null || info.major <= 0) return;
+        if (cache == null) cache = new ArrayList<>();
+        if (cache.stream().noneMatch(j -> j.home.equals(info.home))) {
+            cache.add(info);
+            cache.sort(Comparator.comparingInt((JavaInfo j) -> j.major)
+                    .thenComparing(j -> j.home.toString()));
+        }
+        writeCacheFile(cache);
+    }
+
+    /** 扫描结果落盘：每行一个 Java home；首扫为空写 #empty 标记（避免每次启动重复扫盘） */
+    private static void writeCacheFile(List<JavaInfo> out) {
+        if (cacheFile == null) return;
+        try {
+            if (cacheFile.getParent() != null) Files.createDirectories(cacheFile.getParent());
+            List<String> lines = new ArrayList<>();
+            lines.add("# YHCL Java 缓存：首次启动扫描结果，每行一个 Java home（勿手改）");
+            if (out.isEmpty()) lines.add("#empty");
+            else out.forEach(j -> lines.add(j.home.toString()));
+            Files.write(cacheFile, lines, StandardCharsets.UTF_8,
+                    java.nio.file.StandardOpenOption.CREATE,
+                    java.nio.file.StandardOpenOption.TRUNCATE_EXISTING);
+        } catch (IOException ignored) { }
+    }
 
     /** 运行 Mod 必需的模块：Mixin 内嵌 Gson 引用 java.sql.Time，裁掉 java.sql 启动即崩；
      *  jdk.dynalink 是整合包自带的 nashorn（org.openjdk.nashorn）requires 的模块，

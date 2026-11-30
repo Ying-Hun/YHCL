@@ -14,6 +14,8 @@ public final class Launcher {
 
     public static void main(String[] args) {
         installDiagnostics();
+        // Java 扫描缓存：首次启动全盘扫描一次并落盘，之后都直接读缓存不再扫系统
+        JavaLocator.initCacheFile(appDir().resolve("java.cache"));
         // 动画帧率 120：必须在 JavaFX 工具包初始化前设置（用户可用 -Djavafx.animation.pulse 覆盖）
         System.getProperties().putIfAbsent("javafx.animation.pulse", "120");
         App.main(args);

@@ -13,7 +13,7 @@ import java.util.function.Consumer;
 
 /**
  * SakuraFrp frpc 客户端管理器：只负责启动/停止进程、回传运行日志。
- * frpc.exe 由用户手动下载/选择，启动器不做任何自动下载。
+ * frpc.exe 不随安装包分发，由 App 首次使用时按需下载到 tools\frpc。
  */
 public final class FrpManager {
 
@@ -51,7 +51,7 @@ public final class FrpManager {
     /** 启动 frpc。-f 参数格式：访问密钥:隧道ID1,隧道ID2,... */
     public synchronized void start(String accessKey, List<String> tunnelIds) throws Exception {
         if (running.get()) throw new IOException("frpc 已在运行");
-        if (!frpcReady()) throw new IOException("未找到内置 frpc（YHCL\\tools\\frpc\\frpc.exe），请重新安装启动器");
+        if (!frpcReady()) throw new IOException("未找到 frpc（YHCL\\tools\\frpc\\frpc.exe）");
         if (accessKey == null || accessKey.isBlank()) throw new IOException("访问密钥不能为空");
         if (tunnelIds == null || tunnelIds.isEmpty()) throw new IOException("请至少选择一个隧道");
 
