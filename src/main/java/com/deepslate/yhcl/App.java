@@ -5836,11 +5836,7 @@ public final class App extends Application {
                         showUpdateDialog("已是最新版本", "v" + Launcher.VERSION,
                                 "当前已是最新版本，无需更新。", null);
                     } else {
-                        String extra = fl.assetUrl() != null
-                                ? "发布页可直接下载安装包。" : "请前往发布页手动下载。";
-                        showUpdateDialog("发现新版本 " + fl.tag(), "数据源：" + fl.source() + "　" + extra,
-                                "点「打开发布页」用浏览器打开，下载新版后替换旧的 YHCL.exe 即可。",
-                                fl.pageUrl());
+                        showUpdateFoundDialog(fl);
                     }
                 });
             });
@@ -7235,6 +7231,181 @@ public final class App extends Application {
             log("无法自动打开发布页：" + ex.getMessage());
             showToast("无法自动打开浏览器", true);
         }
+    }
+
+    /** 发现新版本：可直接在启动器内下载新版，覆盖原 exe 后自动重启到新版本 */
+    private void showUpdateFoundDialog(UpdateChecker.Latest up) {
+        if (!Platform.isFxApplicationThread()) {
+            Platform.runLater(() -> showUpdateFoundDialog(up));
+            return;
+        }
+        Stage st = new Stage();
+        st.initModality(Modality.APPLICATION_MODAL);
+        st.initOwner(rootPane.getScene().getWindow());
+        st.setTitle("检查更新");
+        st.setResizable(false);
+
+        Label badge = new Label("↑");
+        badge.setStyle("-fx-background-color: linear-gradient(from 0% 0% to 100% 100%, #2dd4bf, #0d9488);"
+                + " -fx-background-radius: 16; -fx-text-fill: white; -fx-font-size: 20px;"
+                + " -fx-font-weight: 900; -fx-min-width: 36; -fx-min-height: 36; -fx-alignment: center;");
+
+        Label head = new Label("发现新版本 " + up.tag());
+        head.getStyleClass().add("h2");
+        Label sub = new Label("数据源：" + up.source() + "　当前版本：v" + Launcher.VERSION);
+        sub.getStyleClass().addAll("small", "muted");
+        sub.setWrapText(true);
+        sub.setMaxWidth(420);
+        VBox headBox = new VBox(3, head, sub);
+        HBox header = new HBox(12, badge, headBox);
+        header.setAlignment(Pos.CENTER_LEFT);
+
+        Label tip = new Label("点「立即更新」直接下载新版并覆盖当前启动器，下载完成后会自动关闭并重新打开。");
+        tip.getStyleClass().add("muted");
+        tip.setWrapText(true);
+        tip.setMaxWidth(430);
+
+        ProgressBar bar = new ProgressBar(0);
+        bar.setMaxWidth(Double.MAX_VALUE);
+        bar.setVisible(false);
+        bar.setManaged(false);
+        Label status = new Label();
+        status.getStyleClass().addAll("small", "muted");
+        status.setWrapText(true);
+        status.setMaxWidth(430);
+        status.setVisible(false);
+        status.setManaged(false);
+
+        Button later = new Button("稍后再说");
+        later.getStyleClass().add("ghost-btn");
+        later.setOnAction(e -> st.close());
+        Button page = new Button("打开发布页");
+        page.getStyleClass().add("ghost-btn");
+        page.setOnAction(e -> openUpdatePage(up.pageUrl()));
+        Button upd = new Button("立即更新");
+        upd.getStyleClass().add("accent-btn");
+        upd.setOnAction(e -> {
+            Path exe = currentExePath();
+            if (exe == null) {
+                status.setText("没找到启动器 exe 的位置（可能是以 jar 方式运行），请用「打开发布页」手动下载。");
+                status.setVisible(true);
+                status.setManaged(true);
+                return;
+            }
+            upd.setDisable(true);
+            later.setDisable(true);
+            page.setDisable(true);
+            upd.setText("下载中…");
+            bar.setVisible(true);
+            bar.setManaged(true);
+            status.setVisible(true);
+            status.setManaged(true);
+            status.setText("正在下载 " + up.tag() + "…");
+            pool.submit(() -> downloadAndApplyUpdate(up, exe, bar, status, () -> {
+                upd.setText("立即更新");
+                upd.setDisable(false);
+                later.setDisable(false);
+                page.setDisable(false);
+            }));
+        });
+        HBox btns = new HBox(10, later, page, upd);
+        btns.setAlignment(Pos.CENTER_RIGHT);
+
+        VBox box = new VBox(16, header, tip, bar, status, btns);
+        box.setPadding(new Insets(26));
+        box.setPrefWidth(490);
+
+        Scene scene = new Scene(box);
+        scene.setFill(Color.web("#f4fbfa"));
+        var css = getClass().getResource(DARKSLATE_CSS);
+        if (css != null) scene.getStylesheets().add(css.toExternalForm());
+        st.setScene(scene);
+        st.show();
+    }
+
+    /** 当前启动器 exe 的完整路径（SFX stub 启动时写入 YHCL\launcher.path）；开发期以 jar 运行返回 null */
+    private static Path currentExePath() {
+        try {
+            Path f = Launcher.appDir().resolve("launcher.path");
+            if (Files.isRegularFile(f)) {
+                String s = Files.readString(f, StandardCharsets.UTF_8).trim();
+                if (!s.isEmpty()) {
+                    Path p = Path.of(s);
+                    if (Files.isRegularFile(p)) return p;
+                }
+            }
+        } catch (Exception ignored) { }
+        return null;
+    }
+
+    /** 下载新版到临时文件 → 校验是 PE 可执行文件 → 覆盖原 exe → 延迟重启 */
+    private void downloadAndApplyUpdate(UpdateChecker.Latest up, Path exe,
+                                        ProgressBar bar, Label status, Runnable onFail) {
+        Path tmp = exe.resolveSibling(exe.getFileName().toString() + ".new");
+        try {
+            long[] lastUi = {0};
+            UpdateChecker.download(up, tmp, (done, total) -> {
+                long now = System.currentTimeMillis();
+                if (now - lastUi[0] < 120 && (total <= 0 || done < total)) return;   // 限频，别把 FX 线程刷爆
+                lastUi[0] = now;
+                String txt = total > 0
+                        ? String.format(java.util.Locale.ROOT, "正在下载 %s：%.1f / %.1f MB（%.0f%%）",
+                        up.tag(), done / 1048576.0, total / 1048576.0, done * 100.0 / total)
+                        : String.format(java.util.Locale.ROOT, "正在下载 %s：%.1f MB", up.tag(), done / 1048576.0);
+                Platform.runLater(() -> {
+                    if (total > 0) bar.setProgress(Math.min(1, done * 1.0 / total));
+                    status.setText(txt);
+                });
+            });
+            long size = Files.size(tmp);
+            if (size < 3L * 1024 * 1024 || !isPeFile(tmp)) {   // 防止把错误页/半截文件当成 exe
+                Files.deleteIfExists(tmp);
+                throw new IOException("下载文件校验失败（" + size + " 字节），请稍后重试");
+            }
+            Platform.runLater(() -> status.setText("下载完成，正在替换启动器…"));
+            try {
+                Files.move(tmp, exe, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } catch (Exception e) {
+                Files.deleteIfExists(tmp);
+                throw new IOException("无法覆盖原启动器（可能被占用或没有写入权限）：" + e.getMessage());
+            }
+            log("自更新完成：" + exe + "（" + size + " 字节），准备重启");
+            Platform.runLater(() -> {
+                status.setText("更新完成，正在重启启动器…");
+                PauseTransition wait = new PauseTransition(Duration.millis(900));
+                wait.setOnFinished(ev -> relaunchApplication(exe));
+                wait.play();
+            });
+        } catch (Exception e) {
+            log("自更新失败：" + e);
+            try { Files.deleteIfExists(tmp); } catch (Exception ignored) { }
+            Platform.runLater(() -> {
+                status.setText("更新失败：" + e.getMessage());
+                onFail.run();
+            });
+        }
+    }
+
+    /** 文件头是否为 PE（MZ） */
+    private static boolean isPeFile(Path p) {
+        try (var in = Files.newInputStream(p)) {
+            byte[] b = in.readNBytes(2);
+            return b.length == 2 && b[0] == 'M' && b[1] == 'Z';
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 延迟启动新 exe：先让当前进程完全退出（释放 jar 文件锁），再启动新版 */
+    private void relaunchApplication(Path exe) {
+        try {
+            new ProcessBuilder("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
+                    "Start-Sleep -Milliseconds 1500; Start-Process -FilePath '" + exe + "'").start();
+        } catch (Exception e) {
+            log("重启启动器失败：" + e);
+        }
+        Platform.exit();
+        System.exit(0);
     }
 
     /* ==================== 杂项 ==================== */

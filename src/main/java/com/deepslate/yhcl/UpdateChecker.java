@@ -139,6 +139,57 @@ public final class UpdateChecker {
         return MAPPER.readTree(resp.body());
     }
 
+    /** 下载进度回调：done=已下载字节，total=总字节（-1 表示服务器未给 Content-Length） */
+    public interface Progress {
+        void report(long done, long total);
+    }
+
+    /**
+     * 下载安装包到 target（先写临时文件由调用方处理）：优先用 Release 里的资产直链，
+     * 失败再按 tag 拼 GitHub 官方下载地址重试。
+     */
+    public static void download(Latest l, java.nio.file.Path target, Progress p) throws Exception {
+        List<String> urls = new ArrayList<>();
+        if (l.assetUrl() != null && !l.assetUrl().isBlank()) urls.add(l.assetUrl());
+        if (!l.tag().isBlank())
+            urls.add("https://github.com/Ying-Hun/YHCL/releases/download/" + l.tag() + "/YHCL.exe");
+        Exception last = null;
+        for (String url : urls) {
+            try {
+                fetchTo(url, target, p);
+                return;
+            } catch (Exception e) {
+                last = e;   // 换下一条直链
+            }
+        }
+        throw last != null ? last : new java.io.IOException("没有可用的下载地址");
+    }
+
+    private static void fetchTo(String url, java.nio.file.Path target, Progress p) throws Exception {
+        HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+                .timeout(Duration.ofMinutes(10))     // 安装包十几 MB，别用 10 秒的短超时
+                .header("User-Agent", "YHCL-Updater")
+                .GET().build();
+        HttpResponse<java.io.InputStream> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofInputStream());
+        if (resp.statusCode() / 100 != 2)
+            throw new java.io.IOException("HTTP " + resp.statusCode() + "：" + url);
+        long total = resp.headers().firstValueAsLong("Content-Length").orElse(-1);
+        try (java.io.InputStream in = resp.body();
+             java.io.OutputStream out = java.nio.file.Files.newOutputStream(target,
+                     java.nio.file.StandardOpenOption.CREATE,
+                     java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
+                     java.nio.file.StandardOpenOption.WRITE)) {
+            byte[] buf = new byte[64 * 1024];
+            long done = 0;
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+                done += n;
+                p.report(done, total);
+            }
+        }
+    }
+
     /** latest 是否比 current 新：数字段逐段比较，长度不等补 0；全相等视为同版本 */
     public static boolean isNewer(String current, String latest) {
         List<BigInteger> a = nums(current), b = nums(latest);
