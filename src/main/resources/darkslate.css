@@ -560,8 +560,19 @@
 .custom-bg .chip { -fx-text-fill: tx-solid-3; }
 .custom-bg .chip:hover { -fx-text-fill: tx-solid; }
 .custom-bg .chip:selected { -fx-text-fill: tx-solid-strong; }
-.custom-bg .win-btn { -fx-text-fill: tx-accent; }
-.custom-bg .win-btn:hover, .custom-bg .win-close:hover { -fx-text-fill: tx-accent-strong; }
+/* 标题栏按钮压在壁纸上、可能落在任意明暗区域：固定深色半透明底 + 白字，保证始终可辨 */
+.custom-bg .win-btn {
+  -fx-text-fill: #ffffff;
+  -fx-background-color: rgba(12, 24, 32, 0.66);
+}
+.custom-bg .win-btn:hover {
+  -fx-background-color: rgba(13, 148, 136, 0.92);
+  -fx-text-fill: #ffffff;
+}
+.custom-bg .win-close:hover {
+  -fx-background-color: rgba(214, 69, 63, 0.94);
+  -fx-text-fill: #ffffff;
+}
 /* 导航按钮文字同样随背景明暗翻转 */
 .custom-bg .rail-btn { -fx-text-fill: tx-solid-3; }
 .custom-bg .rail-btn:hover { -fx-text-fill: tx-solid; }
