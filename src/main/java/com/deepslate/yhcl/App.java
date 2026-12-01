@@ -17,6 +17,7 @@ import javafx.animation.Timeline;
 import javafx.animation.TranslateTransition;
 import javafx.application.Application;
 import javafx.application.Platform;
+import javafx.geometry.Bounds;
 import javafx.geometry.Insets;
 import javafx.geometry.Point2D;
 import javafx.geometry.Pos;
@@ -36,6 +37,8 @@ import javafx.scene.input.Clipboard;
 import javafx.scene.input.ClipboardContent;
 import javafx.scene.input.DragEvent;
 import javafx.scene.input.Dragboard;
+import javafx.scene.input.MouseButton;
+import javafx.scene.input.MouseEvent;
 import javafx.scene.input.ScrollEvent;
 import javafx.scene.input.TransferMode;
 import javafx.scene.layout.*;
@@ -43,6 +46,7 @@ import javafx.scene.image.Image;
 import javafx.scene.image.ImageView;
 import javafx.scene.image.PixelFormat;
 import javafx.scene.image.PixelReader;
+import javafx.scene.image.PixelWriter;
 import javafx.scene.image.WritableImage;
 import javafx.scene.paint.Color;
 import javafx.scene.paint.CycleMethod;
@@ -75,8 +79,10 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -100,6 +106,12 @@ public final class App extends Application {
     private final ObjectMapper mapper = new ObjectMapper();
     /** 每个版本的独立设置（版本 ID → 设置） */
     private final Map<String, VerSetting> verSettings = new LinkedHashMap<>();
+    /** 版本备注：版本 id → 用户自定义备注（持久化到 config.json） */
+    private final Map<String, String> verNotes = new LinkedHashMap<>();
+    /** 界面语言（zh/en/ja）：UI 构建前从 config 预读，loadConfig 复核，切换后重启生效 */
+    private String uiLang = "zh";
+    /** translateTree 漏翻诊断预算：每次全树翻译前重置，miss 的中文文本写 yhcl.log（限流防刷屏） */
+    private int i18nDiagLeft;
     private static final Path CONFIG = Launcher.appDir().resolve("config.json");
     private static final String DARKSLATE_CSS = "/darkslate.css";
     private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm:ss");
@@ -120,6 +132,7 @@ public final class App extends Application {
     private TextArea logArea;
     private Label crumb, memLabel, selLabel, statusLabel, manifestInfo, javaScanInfo;
     private Label accountLabel;
+    private Label offlineTipLb;   // 首页「离线玩家名」标签（登录后整组隐藏）
     private Label yggdrNote;   // 版本设置「第三方登录」状态行
     private TextField userField, javaField, dirField, jvmField, searchField;
     private Slider memSlider;
@@ -146,10 +159,50 @@ public final class App extends Application {
     private VBox homePage, versionsPage, settingsPage, logsPage, detailPage;
     private StackPane pageHolder;
     private Pane currentPage;
+    private String currentPageName = "首页";   // 当前面包屑名：语言切换重建 UI 后恢复显示
+    private Scene mainScene;                   // 主场景：语言切换重建 UI 时 setRoot 换根（CSS/事件过滤器保留）
     private ParallelTransition pageAnim;   // 当前页面入场动画（快速连击时先停旧的）
     private Node animNode;                 // 正在做入场动画的节点（stop 后须手动复位）
-    private ToggleButton railHome, railDl, railFrp, railShots, railSett, railLogs;
+    private final List<Node> animKids = new ArrayList<>();   // 页面入场逐级动画的顶层子节点
+    /* ---- 左侧导航选中滑块（PCL2 顶部导航药丸同款：在选项之间滑动） ---- */
+    private StackPane railRoot;
+    private VBox railBox;
+    private Region railPill;
+    private boolean railPillPlaced;
+    private static final String PILL_ANIM = "yhclRailPillAnim";
+    private static final String EXIT_ANIM = "yhclPageExitAnim";
+    private Animation crumbAnim;           // 面包屑文字淡出淡入
+    private Animation toastAnim;           // 提示条滑入/滑出
+    private Node pressedBtn;               // 当前按下的按钮（全局按压缩放）
+    private static final String PRESS_ANIM = "yhclPressAnim";
+    private static final Set<String> PRESS_CLASSES =
+            Set.of("accent-btn", "ghost-btn", "chip", "rail-btn", "win-btn");
+
+    /* ---- PCL2 风格缓动（对齐开源仓库 ModAnimation.vb 的 AniEaseOutFluent / AniEaseOutBack） ---- */
+    private static final Interpolator EASE_OUT_WEAK = fluentOut(2);     // Weak
+    private static final Interpolator EASE_OUT_MIDDLE = fluentOut(3);   // Middle
+    private static final Interpolator EASE_OUT_STRONG = fluentOut(4);   // Strong
+    private static final Interpolator EASE_OUT_EXTRA = fluentOut(5);    // ExtraStrong
+    /** 轻 back-out：接近终点时轻微冲过头再回落（PCL2 AniEaseOutBack，过冲压到 ~6% 保丝滑不发抖） */
+    private static final Interpolator EASE_OUT_BACK = new Interpolator() {
+        @Override protected double curve(double t) {
+            double u = t - 1, c1 = 1.1, c3 = c1 + 1;
+            return 1 + c3 * u * u * u + c1 * u * u;
+        }
+    };
+
+    /** AniEaseOutFluent(power)：1 - (1 - t)^power */
+    private static Interpolator fluentOut(int power) {
+        return new Interpolator() {
+            @Override protected double curve(double t) {
+                return 1 - Math.pow(1 - t, power);
+            }
+        };
+    }
+    private ToggleButton railHome, railDl, railFrp, railShots, railSkin, railSett, railLogs;
     private StackPane rootPane;
+    /** 开屏动画层（盖在 rootPane 最上，初始化完成后淡出移除） */
+    private StackPane splashLayer;
     private Label toast;
     private PauseTransition toastHide;
     private List<VersionEntry> manifestCache = List.of();
@@ -177,6 +230,25 @@ public final class App extends Application {
     private FlowPane shotsGrid;          // 缩略图网格
     private Label shotsStatus;           // 状态行（目录 + 张数）
     private final List<Path> shotsList = new ArrayList<>();   // 当前展示的截图文件（与网格一一对应）
+
+    /* ---- 皮肤创作（一级页面） ---- */
+    private VBox skinPage;
+    private Canvas skinCanvas;
+    private static final int SKIN_ZOOM = 6;         // 画布缩放：64×64 → 384×384
+    private final int[] skinPixels = new int[64 * 64];   // 非预乘 ARGB 像素
+    private ToggleButton skinToolPencil, skinToolEraser, skinToolPicker, skinToolFill;
+    private ColorPicker skinColorPicker;
+    private Button skinUndoBtn, skinRedoBtn;
+    private ImageView skinHeadPreview, skinBodyPreview;
+    private Label skinEditorStatus, skinSavedNote;
+    private final Deque<int[]> skinUndoStack = new ArrayDeque<>();
+    private final Deque<int[]> skinRedoStack = new ArrayDeque<>();
+    private int skinLastX = -1, skinLastY = -1;
+    /* 3D 模型视图（与平面贴图切换） */
+    private Canvas skin3dCanvas;
+    private ToggleButton skinViewFlat, skinView3d;
+    private double skinYaw = -26, skinPitch = 8, skinDragX, skinDragY;
+    private final Map<String, Image> skinFaceTexCache = new HashMap<>();
 
     /* ---- 联机模块：一级入口 + 樱花二级子页 ---- */
     private VBox frpHubPage;
@@ -210,6 +282,8 @@ public final class App extends Application {
     private CheckBox memOptBox, chkHighGpu, chkLaunchWrap, chkLwjglAgent;
     private ImageView skinPreview;
     private Label skinFileNote;
+    private ImageView homeAvatar;        // 首页账户头像（正版取角色皮肤，未登录取离线皮肤）
+    private Label homeAvatarLetter;      // 无皮肤时的首字母占位
     private Button skinImportBtn;   // 仅皮肤模式为「自定义」时可点
     // 运行时设置值（随 config.json 持久化）
     private String windowTitle = "", customInfo = "", launcherVis = "keep",
@@ -217,6 +291,25 @@ public final class App extends Application {
             preLaunchCmd = "", gcMode = "g1", offlineSkin = "random",
             customSkinFile = "", customBgFile = "";
     private double customBgDim = 0.35;   // 背景暗色蒙版不透明度 0~0.8
+    private String musicFile = "";        // 背景音乐单曲路径（导入后位于 YHCL/music/）
+    private String musicDir = "";         // 音乐文件夹（优先于单曲：扫描建播放列表）
+    private double musicVolume = 0.5;     // 背景音乐音量 0~1
+    private boolean musicLoop = true, musicAutoPlay = true, musicStarted;
+    private boolean musicShuffle = false;      // 随机播放
+    private boolean musicPauseOnLaunch = true; // 游戏启动后自动暂停，游戏退出后自动开始播放
+    private boolean musicPlayOnLaunch = false; // 游戏启动后自动开始播放，游戏退出后自动暂停播放
+    private boolean musicPauseByGame;          // 当前暂停是否由游戏联动触发
+    private final java.util.List<Path> musicPlaylist = new java.util.ArrayList<>(); // 扫描出的播放列表
+    private int musicIndex;               // 当前曲目索引（持久化，重启接着放）
+    private int musicGen;                 // 播放代际：异步转码回调时防过期切歌
+    private javafx.scene.media.MediaPlayer bgPlayer;   // 背景音乐播放器（不在场景树，rebuildUI 不打断播放）
+    private SmtcBridge smtc;              // SMTC 系统媒体控制桥（懒初始化）
+    private boolean smtcTried;            // SMTC init 失败只试一次
+    private StackPane musicBall;          // 右下角音乐圆球（PCL 式，常驻）
+    private Label musicBallIcon;          // ♪ 播放中 / ▶ 已暂停
+    private Label musicFileLb, musicStatusLb;
+    private Slider musicVolSlider;
+    private CheckBox musicLoopCb, musicAutoCb, musicShuffleCb, musicPauseGameCb, musicPlayGameCb;
     private boolean memOptimize = false, highPerfGpu = false,
             disableLaunchWrapper = false, disableLwjglAgent = false;
     private Pane bgLayer, bgDim, bgTint;   // 自定义背景图层 + 暗色蒙版层 + 全局色调层（root 最底层）
@@ -325,6 +418,18 @@ public final class App extends Application {
     private ScrollPane modDlScroll;      // 统一滚动容器（一级列表页 / 二级版本页切换内容）
     /* ---- 收藏（模组/整合包/材质包/光影） ---- */
     private final List<FavEntry> favList = new ArrayList<>();   // 持久化到 config.json
+    /* ---- 联机页「我的服务器」（持久化到 config.json，Server List Ping 查 Motd/延迟） ---- */
+    private final List<ServerEntry> serverList = new ArrayList<>();
+    private VBox srvCards;
+    private Label srvStatus;
+    private TextField srvNameField, srvAddrField;
+    /* ---- 游戏管理页（截图 | 存档 两个 tab） ---- */
+    private VBox savesBox, shotsBody, savesBody;
+    private Label savesStatus;
+    private ToggleGroup shotsTabG;
+    /* ---- 版本设置页：修复游戏文件 ---- */
+    private Button vsRepairBtn;
+    private Label vsRepairStatus;
     private VBox favPage, favCards;
     private Label favStatus;
     private VBox modDlListContent;       // 一级页：搜索 + 过滤 + 卡片列表
@@ -496,15 +601,23 @@ public final class App extends Application {
     private String memRangeText() {
         String range = minMemMB + "–" + maxMemMB + " MB";
         if (totalMemMB > 0) {
-            return "可调范围 " + range + "（本机内存 " + totalMemMB + " MB），改动自动保存";
+            return String.format(I18n.t("可调范围 %s（本机内存 %d MB），改动自动保存"), range, totalMemMB);
         }
-        return "可调范围 " + range + "，改动自动保存";
+        return String.format(I18n.t("可调范围 %s，改动自动保存"), range);
     }
 
     /* ==================== 启动 ==================== */
     @Override
     public void start(Stage stage) {
         detectMemoryRange();          // 先探测本机物理内存，再构建设置页
+        // UI 构建前先加载语言包（t() 在构建时求值；完整配置在入场后 loadConfig 复核）
+        try {
+            if (Files.exists(CONFIG)) {
+                Config c0 = mapper.readValue(CONFIG.toFile(), Config.class);
+                uiLang = c0.uiLang == null || c0.uiLang.isBlank() ? "zh" : c0.uiLang;
+                I18n.load(uiLang);
+            }
+        } catch (Exception ignored) { }
         homePage = buildHome();
         versionsPage = buildVersions();
         detailPage = buildDetail();
@@ -525,10 +638,12 @@ public final class App extends Application {
         voxPage = buildVox();
         frpHubPage = buildFrpHub();
         shotsPage = buildShots();
+        skinPage = buildSkin();
         settingsPage = buildSettings();
         logsPage = buildLogs();
 
         downloadBall = buildDownloadBall();
+        musicBall = buildMusicBall();
         dlTicker = new Timeline(new KeyFrame(Duration.millis(400), e -> refreshDownload()));
         dlTicker.setCycleCount(Animation.INDEFINITE);
         ballAutoHide = new PauseTransition(Duration.seconds(6));
@@ -583,16 +698,21 @@ public final class App extends Application {
 
         // 悬浮球叠在最上层，固定在右下角
 
-        StackPane root = new StackPane(bgWrap, bgTint, shell, downloadBall);
+        StackPane root = new StackPane(bgWrap, bgTint, shell, downloadBall, musicBall);
 
         StackPane.setAlignment(downloadBall, Pos.BOTTOM_RIGHT);
+        StackPane.setAlignment(musicBall, Pos.BOTTOM_RIGHT);
 
         StackPane.setMargin(shell, new Insets(10));
 
         StackPane.setMargin(downloadBall, new Insets(0, 34, 34, 0));
+        StackPane.setMargin(musicBall, new Insets(0, 34, 34, 0));
 
         rootPane = root;
         hardenComboPopups(root);   // 全部下拉弹层文字锁固定深色（白底弹层防白字）
+        installPressAnim(root);    // PCL2 同款按钮按压缩放（按下 0.955，松开回弹）
+        splashLayer = buildSplash();
+        rootPane.getChildren().add(splashLayer);   // 开屏层盖最上（stage.show 前入树，首帧即有内容）
 
 
 
@@ -617,6 +737,7 @@ public final class App extends Application {
 
 
                 Scene scene = new Scene(root, 1180, 760);
+        mainScene = scene;
         scene.setFill(Color.TRANSPARENT);
         installCss(scene);
         installModDrop(scene);   // 拖入 .jar / 整合包压缩包自动安装
@@ -650,6 +771,7 @@ public final class App extends Application {
         stage.setScene(scene);
         stage.setMinWidth(980);
         stage.setMinHeight(660);
+        installEdgeResize(scene, stage);   // 无系统边框：鼠标滑到窗口边缘拖拽缩放
         for (Image logo : new Image[]{
                 loadLogo("/logo-256.png"), loadLogo("/logo-64.png"), loadLogo("/logo-32.png")}) {
             if (logo != null) stage.getIcons().add(logo);   // 资源缺失时跳过，避免 getIcons() 收 null 直接崩溃
@@ -718,15 +840,21 @@ public final class App extends Application {
         // 隐藏启动器模式下窗口被 hide 不退出应用
         Platform.setImplicitExit(false);
 
-        loadConfig();
-        detectLocalGameDir();
-        ensureJavaOnFirstRun();
-        refreshInstalled();
-        showPage(homePage, "首页");
-        log("YHCL 已启动。游戏目录：" + mc.gameDir);
-        silentRefresh();
-        startFxWatchdog();
-        checkUpdateInBackground();
+        // 开屏动画：入场（logo 浮现 + 错峰上浮）播完 → 初始化 → 主页入场与开屏淡出交叉交接
+        playSplashIn(() -> {
+            loadConfig();
+            detectLocalGameDir();
+            ensureJavaOnFirstRun();
+            refreshInstalled();
+            showPage(homePage, "首页");
+            i18nDiagLeft = 100;
+            translateTree(rootPane);   // 非中文启动时全树翻译（构建时 t() 只覆盖了部分文案）
+            log("YHCL 已启动。游戏目录：" + mc.gameDir);
+            silentRefresh();
+            startFxWatchdog();
+            checkUpdateInBackground();
+            playSplashOut(() -> rootPane.getChildren().remove(splashLayer));
+        });
     }
 
     /** 启动后静默检查更新：有新版只 toast + 日志提示，不弹窗打扰；网络失败静默跳过 */
@@ -806,6 +934,70 @@ public final class App extends Application {
         return bar;
     }
 
+    /** 无边框窗口边缘拖拽缩放：鼠标滑到四边/四角（8px 热区）变调整光标，按住拖动改窗口尺寸；拖完即存配置 */
+    private void installEdgeResize(Scene scene, Stage stage) {
+        final double M = 8;
+        final double[] start = new double[4];
+        final double[] press = new double[2];
+        final boolean[] resizing = {false};
+        final int[] dir = {0};
+        scene.addEventFilter(MouseEvent.MOUSE_MOVED, e -> {
+            if (resizing[0]) return;
+            double x = e.getScreenX() - stage.getX();
+            double y = e.getScreenY() - stage.getY();
+            double w = stage.getWidth(), h = stage.getHeight();
+            // R角（圆角 24px 范围）优先判对角：角部只给对角拉伸，不出现横向/竖向光标；
+            // 四边中段（8px 热区）才给单向拉伸
+            final double C = 24;
+            int d;
+            if (x < C && y < C) d = 5;                    // 左上角 → 左上/右下对角
+            else if (x > w - C && y < C) d = 6;           // 右上角 → 右上/左下对角
+            else if (x < C && y > h - C) d = 9;           // 左下角 → 左下/右上对角
+            else if (x > w - C && y > h - C) d = 10;      // 右下角 → 右下/左上对角
+            else if (x < M) d = 1;
+            else if (x > w - M) d = 2;
+            else if (y < M) d = 4;
+            else if (y > h - M) d = 8;
+            else d = 0;
+            dir[0] = d;
+            scene.setCursor(switch (d) {
+                case 1 -> Cursor.W_RESIZE; case 2 -> Cursor.E_RESIZE;
+                case 4 -> Cursor.N_RESIZE; case 8 -> Cursor.S_RESIZE;
+                case 5 -> Cursor.NW_RESIZE; case 6 -> Cursor.NE_RESIZE;
+                case 9 -> Cursor.SW_RESIZE; case 10 -> Cursor.SE_RESIZE;
+                default -> null;
+            });
+        });
+        scene.addEventFilter(MouseEvent.MOUSE_PRESSED, e -> {
+            if (dir[0] == 0 || e.getButton() != MouseButton.PRIMARY) return;
+            resizing[0] = true;
+            start[0] = stage.getX(); start[1] = stage.getY();
+            start[2] = stage.getWidth(); start[3] = stage.getHeight();
+            press[0] = e.getScreenX(); press[1] = e.getScreenY();
+            e.consume();   // 拦下标题栏拖动/按钮点击，避免缩放时误拖窗口
+        });
+        scene.addEventFilter(MouseEvent.MOUSE_DRAGGED, e -> {
+            if (!resizing[0]) return;
+            double dx = e.getScreenX() - press[0], dy = e.getScreenY() - press[1];
+            int d = dir[0];
+            double nx = start[0], ny = start[1], nw = start[2], nh = start[3];
+            if ((d & 2) != 0) nw = Math.max(stage.getMinWidth(), start[2] + dx);
+            if ((d & 8) != 0) nh = Math.max(stage.getMinHeight(), start[3] + dy);
+            if ((d & 1) != 0) { nw = Math.max(stage.getMinWidth(), start[2] - dx); nx = start[0] + (start[2] - nw); }
+            if ((d & 4) != 0) { nh = Math.max(stage.getMinHeight(), start[3] - dy); ny = start[1] + (start[3] - nh); }
+            stage.setX(nx); stage.setY(ny);
+            stage.setWidth(nw); stage.setHeight(nh);
+            e.consume();
+        });
+        scene.addEventFilter(MouseEvent.MOUSE_RELEASED, e -> {
+            if (resizing[0]) {
+                resizing[0] = false;
+                saveConfig();   // 拖完即存，下次启动恢复该尺寸
+                e.consume();
+            }
+        });
+    }
+
     /** 刷新启动器标题：标题栏文字与窗口标题都带上「自定义信息」 */
     private void refreshTitleText() {
         String base = "YHCL · Minecraft 启动器";
@@ -837,6 +1029,7 @@ public final class App extends Application {
             Files.copy(f.toPath(), dest, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
             customSkinFile = dest.toString();
             refreshSkinPreview();
+            refreshHomeAvatar();
             saveConfig();
             log("离线自定义皮肤已导入：" + dest);
         } catch (Exception ex) {
@@ -865,6 +1058,106 @@ public final class App extends Application {
             if (skinFileNote != null)
                 skinFileNote.setText("未导入皮肤（自定义/随机模式将使用默认 Steve/Alex 皮肤）");
         }
+    }
+
+    /* ==================== 首页账户头像 ==================== */
+
+    /** 刷新首页头像：正版登录取该角色皮肤，否则取当前离线皮肤（自定义 / 默认 Steve、Alex / 正版同名） */
+    private void refreshHomeAvatar() {
+        if (homeAvatar == null) return;
+        boolean ms = !accountToken.isBlank() && "microsoft".equals(accountType);
+        String name = ms ? accountName : (userField != null ? userField.getText().trim() : "");
+        final String initial = name.isBlank() ? "?" : name.substring(0, 1).toUpperCase(Locale.ROOT);
+        final String uuid = accountUuid;
+        final String ver = currentVersionId();
+        pool.submit(() -> {
+            Image head = null;
+            try {
+                byte[] png = ms ? Files.readAllBytes(mc.fetchSkin(uuid, false)) : offlineSkinPng(name, ver);
+                if (png != null) head = headFromSkin(png);
+            } catch (Exception ignored) {   // 没有皮肤 / 网络不通：保留首字母占位
+            }
+            final Image img = head;
+            Platform.runLater(() -> applyHomeAvatar(img, initial));
+        });
+    }
+
+    private void applyHomeAvatar(Image img, String initial) {
+        if (homeAvatar == null) return;
+        boolean has = img != null;
+        homeAvatar.setImage(img);
+        homeAvatar.setVisible(has);
+        homeAvatar.setManaged(has);
+        if (homeAvatarLetter != null) {
+            homeAvatarLetter.setText(initial);
+            homeAvatarLetter.setVisible(!has);
+            homeAvatarLetter.setManaged(!has);
+        }
+    }
+
+    /** 未登录时的头像贴图：official → 同名正版皮肤；导入过自定义皮肤就用它；否则取内置/版本 jar 的 Steve、Alex */
+    private byte[] offlineSkinPng(String name, String ver) throws Exception {
+        String mode = offlineSkin == null || offlineSkin.isBlank() ? "random" : offlineSkin;
+        Path custom = null;
+        try {
+            if (customSkinFile != null && !customSkinFile.isBlank()) custom = Path.of(customSkinFile);
+        } catch (Exception ignored) { }
+        boolean hasCustom = custom != null && Files.isRegularFile(custom);
+        if ("official".equals(mode)) {
+            try {
+                String uuid = mc.premiumUuidByName(name);
+                return Files.readAllBytes(mc.fetchSkin(uuid, false));
+            } catch (Exception e) {
+                // 查不到/没皮肤：继续走下面的本地皮肤
+            }
+        }
+        if (hasCustom) return Files.readAllBytes(custom);   // 导入过自定义皮肤：优先显示它
+        return mc.defaultSkinPng(ver, "alex".equals(mode));
+    }
+
+    /** 从整张皮肤贴图裁出头像：取 8×8 原始像素后按 7 倍整数复制放大成 56×56（像素块锐利，与游戏内一致） */
+    private static Image headFromSkin(byte[] png) {
+        if (png == null || png.length == 0) return null;
+        Image src = new Image(new ByteArrayInputStream(png));
+        if (src.isError()) return null;
+        int w = (int) src.getWidth(), h = (int) src.getHeight();
+        if (w < 64 || h < 32) return null;
+        int scale = Math.max(1, w / 64);
+        int half = Math.max(0, scale / 2);      // HD 皮肤取每块的中心像素，缩回标准 8×8
+        int[] pix = new int[64];                // 先取出 8×8 颜色
+        PixelReader r = src.getPixelReader();
+        int hx = 8 * scale, hy = 8 * scale;
+        for (int y = 0; y < 8; y++)
+            for (int x = 0; x < 8; x++)
+                pix[y * 8 + x] = r.getArgb(hx + x * scale + half, hy + y * scale + half);
+        int ox = 40 * scale, oy = 8 * scale;    // 帽子/头发层（旧版 64x32 皮肤没有这一层）
+        if (w >= ox + 8 * scale && h >= oy + 8 * scale) {
+            for (int y = 0; y < 8; y++) {
+                for (int x = 0; x < 8; x++) {
+                    int top = r.getArgb(ox + x * scale + half, oy + y * scale + half);
+                    int a = (top >>> 24) & 0xFF;
+                    if (a == 0) continue;
+                    pix[y * 8 + x] = blendArgb(top, a, pix[y * 8 + x]);
+                }
+            }
+        }
+        // 代码里先放大成 56×56：不依赖 GPU 的缩放过滤，任何 DPI 下都是硬边像素块
+        final int box = 56, factor = box / 8;
+        WritableImage out = new WritableImage(box, box);
+        var pw = out.getPixelWriter();
+        for (int y = 0; y < box; y++)
+            for (int x = 0; x < box; x++)
+                pw.setArgb(x, y, pix[(y / factor) * 8 + (x / factor)]);
+        return out;
+    }
+
+    /** 非预乘 ARGB 叠加：src 以 alpha 覆盖在 dst 上 */
+    private static int blendArgb(int src, int a, int dst) {
+        double sa = a / 255.0;
+        int r = (int) Math.round(((src >> 16) & 0xFF) * sa + ((dst >> 16) & 0xFF) * (1 - sa));
+        int g = (int) Math.round(((src >> 8) & 0xFF) * sa + ((dst >> 8) & 0xFF) * (1 - sa));
+        int b = (int) Math.round((src & 0xFF) * sa + (dst & 0xFF) * (1 - sa));
+        return 0xFF000000 | (r << 16) | (g << 8) | b;
     }
 
     /* ==================== 自定义背景图 ==================== */
@@ -901,6 +1194,517 @@ public final class App extends Application {
         applyCustomBg();
         saveConfig();
         log("已恢复默认背景");
+    }
+
+    /**
+     * 按当前窗口大小适配背景图比例：以「能让背景图完整显示」的那一边（窗口宽或高）为基准，
+     * 另一边按图片宽高比拉伸到对应长度，使窗口可视区域与图片同比例（cover 即等价完整显示）。
+     */
+    private void onFitWindowToBg() {
+        if (customBgFile == null || customBgFile.isBlank()) {
+            alert("未设置背景图", "请先选择一张背景图，再按背景图比例适配窗口。");
+            return;
+        }
+        try {
+            Image img = new Image(Path.of(customBgFile).toUri().toString());
+            if (img.isError() || img.getWidth() <= 1) throw new IOException("背景图读取失败");
+            double ratio = img.getWidth() / img.getHeight();
+            Scene sc = mainStage.getScene();
+            // 窗口边框（含标题栏）占用的宽高：背景铺满的是场景，而非整个窗口
+            double chromeW = sc == null ? 0 : Math.max(0, mainStage.getWidth() - sc.getWidth());
+            double chromeH = sc == null ? 0 : Math.max(0, mainStage.getHeight() - sc.getHeight());
+            double sw = sc == null ? mainStage.getWidth() : sc.getWidth();
+            double sh = sc == null ? mainStage.getHeight() : sc.getHeight();
+            double minSw = Math.max(320, mainStage.getMinWidth() - chromeW);
+            double minSh = Math.max(240, mainStage.getMinHeight() - chromeH);
+            double nw, nh;
+            if (sw / ratio <= sh) {
+                // 以宽为基准时图片高度能完整放进窗口
+                nw = sw;
+                nh = sw / ratio;
+            } else {
+                // 以高为基准时图片宽度能完整放进窗口
+                nh = sh;
+                nw = sh * ratio;
+            }
+            nw = Math.max(minSw, nw);
+            nh = Math.max(minSh, nh);
+            mainStage.setWidth(nw + chromeW);
+            mainStage.setHeight(nh + chromeH);
+            log("窗口已按背景图比例适配：" + (int) (nw + chromeW) + " × " + (int) (nh + chromeH)
+                    + "（背景 " + (int) img.getWidth() + " × " + (int) img.getHeight() + "）");
+        } catch (Exception ex) {
+            alert("适配失败", ex.getMessage());
+        }
+    }
+
+    /* ==================== 背景音乐 ==================== */
+
+    /** 选择背景音乐单曲：复制到 YHCL/music/ 作为播放列表（单曲）开始播放 */
+    private void onChooseMusic() {
+        javafx.stage.FileChooser fc = new javafx.stage.FileChooser();
+        fc.setTitle("选择背景音乐");
+        fc.getExtensionFilters().add(new javafx.stage.FileChooser.ExtensionFilter(
+                "音频 (*.mp3 *.wav *.m4a *.aac *.aiff *.ogg *.flac)", "*.mp3", "*.wav", "*.m4a", "*.aac", "*.aiff", "*.ogg", "*.flac"));
+        java.io.File f = fc.showOpenDialog(mainStage);
+        if (f == null) return;
+        try {
+            Path dir = Launcher.appDir().resolve("music");
+            Files.createDirectories(dir);
+            Path dest = dir.resolve(f.getName());
+            Files.copy(f.toPath(), dest, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            musicFile = dest.toString();
+            musicDir = "";   // 单曲模式优先于文件夹
+            musicIndex = 0;
+            saveConfig();
+            refreshPlaylist();
+            playIndex(0);
+            log("背景音乐已设置：" + dest);
+        } catch (Exception ex) {
+            alert("设置背景音乐失败", ex.getMessage());
+        }
+        refreshMusicRow();
+    }
+
+    /** 重新扫描播放列表（文件夹优先；单曲模式只含 musicFile） */
+    private void refreshPlaylist() {
+        musicPlaylist.clear();
+        if (!musicDir.isBlank()) {
+            Path d = Path.of(musicDir);
+            if (Files.isDirectory(d)) {
+                try (var s = Files.list(d)) {
+                    s.filter(App::isMusicFile)
+                      .sorted(java.util.Comparator.comparing(
+                              p -> p.getFileName().toString().toLowerCase(java.util.Locale.ROOT)))
+                      .forEach(musicPlaylist::add);
+                } catch (Exception ex) {
+                    log("扫描音乐文件夹失败：" + ex.getMessage());
+                }
+            }
+        } else if (!musicFile.isBlank() && Files.exists(Path.of(musicFile))) {
+            musicPlaylist.add(Path.of(musicFile));
+        }
+        if (musicPlaylist.isEmpty()) musicIndex = -1;
+        else musicIndex = Math.floorMod(musicIndex, musicPlaylist.size());
+    }
+
+    /** 是否音频文件（播放列表扫描白名单） */
+    private static boolean isMusicFile(Path p) {
+        String n = p.getFileName().toString().toLowerCase(java.util.Locale.ROOT);
+        return n.endsWith(".mp3") || n.endsWith(".wav") || n.endsWith(".m4a")
+                || n.endsWith(".aac") || n.endsWith(".aiff") || n.endsWith(".ogg")
+                || n.endsWith(".flac");
+    }
+
+    /** FLAC → WAV（缓存于 YHCL/cache/music/，原文件更新则重转）：JavaFX Media 不支持 flac。
+     *  jflac 的 JavaSound SPI 由 shade ServicesResourceTransformer 合并 META-INF/services 提供。
+     *  实测两个坑：① jflac 只支持 FLAC→同位深 PCM（24bit 源转 16bit 会 Unsupported conversion）；
+     *  ② 转换流 frameLength=-1，AudioSystem.write(WAVE) 抛 "stream length not specified"——
+     *  故目标位深跟随源、全量读入内存后手写 WAV 头 */
+    private Path flacToWav(Path flac) throws Exception {
+        Path out = Launcher.appDir().resolve("cache").resolve("music")
+                .resolve(flac.getFileName().toString() + ".wav");
+        if (Files.exists(out) && Files.getLastModifiedTime(out).toMillis()
+                >= Files.getLastModifiedTime(flac).toMillis()) return out;
+        Files.createDirectories(out.getParent());
+        javax.sound.sampled.AudioInputStream ais =
+                javax.sound.sampled.AudioSystem.getAudioInputStream(flac.toFile());
+        javax.sound.sampled.AudioFormat fmt = ais.getFormat();
+        int bits = fmt.getSampleSizeInBits() <= 0 ? 16 : fmt.getSampleSizeInBits();
+        int ch = fmt.getChannels() <= 0 ? 2 : fmt.getChannels();
+        javax.sound.sampled.AudioFormat target = new javax.sound.sampled.AudioFormat(
+                javax.sound.sampled.AudioFormat.Encoding.PCM_SIGNED,
+                fmt.getSampleRate(), bits, ch, (bits / 8) * ch, fmt.getSampleRate(), false);
+        javax.sound.sampled.AudioInputStream conv =
+                javax.sound.sampled.AudioSystem.getAudioInputStream(target, ais);
+        java.io.ByteArrayOutputStream pcm = new java.io.ByteArrayOutputStream(1 << 24);
+        try {
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = conv.read(buf)) > 0) pcm.write(buf, 0, n);
+        } finally {
+            try { conv.close(); } catch (Exception ignored) { }
+            try { ais.close(); } catch (Exception ignored) { }
+        }
+        try (java.io.OutputStream os = Files.newOutputStream(out)) {
+            writeWavHeader(os, pcm.size(), (int) fmt.getSampleRate(), ch, bits);
+            pcm.writeTo(os);
+        }
+        return out;
+    }
+
+    /** 手写 44 字节 WAV 头（PCM little-endian，dataSize 为实际字节数） */
+    private static void writeWavHeader(java.io.OutputStream os, int dataSize, int rate, int ch, int bits)
+            throws java.io.IOException {
+        int byteRate = rate * ch * bits / 8;
+        int blockAlign = ch * bits / 8;
+        byte[] h = new byte[44];
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(h).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        b.put("RIFF".getBytes(java.nio.charset.StandardCharsets.US_ASCII)).putInt(36 + dataSize);
+        b.put("WAVE".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        b.put("fmt ".getBytes(java.nio.charset.StandardCharsets.US_ASCII)).putInt(16);
+        b.putShort((short) 1);          // PCM
+        b.putShort((short) ch);
+        b.putInt(rate);
+        b.putInt(byteRate);
+        b.putShort((short) blockAlign);
+        b.putShort((short) bits);
+        b.put("data".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        b.putInt(dataSize);
+        os.write(h);
+    }
+
+    /** 播放列表第 i 首（越界回绕）；flac 后台转码后播放，其余格式直接播 */
+    private void playIndex(int i) {
+        if (musicPlaylist.isEmpty()) refreshPlaylist();
+        if (musicPlaylist.isEmpty()) { stopBgMusic(); refreshMusicRow(); return; }
+        musicIndex = Math.floorMod(i, musicPlaylist.size());
+        musicPauseByGame = false;
+        saveConfig();
+        stopBgMusic();
+        final int gen = ++musicGen;
+        Path p = musicPlaylist.get(musicIndex);
+        if (p.getFileName().toString().toLowerCase(java.util.Locale.ROOT).endsWith(".flac")) {
+            // JavaFX Media 不支持 flac：jflac 后台转码成 WAV 再播（带缓存），不卡 UI
+            pool.submit(() -> {
+                try {
+                    Path wav = flacToWav(p);
+                    Platform.runLater(() -> {
+                        if (gen == musicGen) startPlayer(wav);
+                    });
+                } catch (Exception ex) {
+                    Platform.runLater(() -> {
+                        if (gen != musicGen) return;
+                        log("FLAC 转码失败：" + ex.getMessage());
+                        showToast("无法播放该 FLAC 文件：" + ex.getMessage(), true);
+                        refreshMusicRow();
+                    });
+                }
+            });
+            refreshMusicRow();
+            return;
+        }
+        startPlayer(p);
+    }
+
+    /** 构造 Media 并开始播放（路径为原文件或转码后的 WAV） */
+    private void startPlayer(Path mediaPath) {
+        try {
+            javafx.scene.media.Media media = new javafx.scene.media.Media(mediaPath.toUri().toString());
+            bgPlayer = new javafx.scene.media.MediaPlayer(media);
+            // 单曲+循环=原地循环；多曲=每曲播一遍，由 onEndOfMedia 切下一首
+            bgPlayer.setCycleCount(musicLoop && musicPlaylist.size() == 1
+                    ? javafx.scene.media.MediaPlayer.INDEFINITE : 1);
+            bgPlayer.setVolume(musicVolume);
+            bgPlayer.setOnError(() -> log("背景音乐播放错误：" + bgPlayer.getError()));
+            bgPlayer.setOnEndOfMedia(this::nextMusic);
+            // play() 后状态异步 READY→PLAYING：监听状态变化刷新圆球图标，开始播放即变 ♪
+            bgPlayer.statusProperty().addListener((o, a, b) -> refreshMusicRow());
+            bgPlayer.play();
+        } catch (Exception ex) {
+            log("背景音乐播放失败：" + ex.getMessage());
+            bgPlayer = null;
+            showToast("无法播放该音乐：" + ex.getMessage(), true);
+        }
+        if (bgPlayer != null) smtcSync(SmtcBridge.STATUS_PLAYING);
+        refreshMusicRow();
+    }
+
+    /** 下一首：随机模式随机切；顺序模式到尾按循环设置回绕或停止 */
+    private void nextMusic() {
+        if (musicPlaylist.isEmpty()) return;
+        if (musicShuffle && musicPlaylist.size() > 1) {
+            int r;
+            do { r = (int) (Math.random() * musicPlaylist.size()); } while (r == musicIndex);
+            playIndex(r);
+        } else if (musicIndex + 1 < musicPlaylist.size()) {
+            playIndex(musicIndex + 1);
+        } else if (musicLoop) {
+            playIndex(0);
+        } else {
+            stopBgMusic();
+            smtcSync(SmtcBridge.STATUS_STOPPED);
+            refreshMusicRow();
+        }
+    }
+
+    /** 上一首（随机模式下同样随机） */
+    private void prevMusic() {
+        if (musicPlaylist.isEmpty()) return;
+        if (musicShuffle && musicPlaylist.size() > 1) {
+            int r;
+            do { r = (int) (Math.random() * musicPlaylist.size()); } while (r == musicIndex);
+            playIndex(r);
+        } else {
+            playIndex(musicIndex - 1);
+        }
+    }
+
+    /** 播放背景音乐：重建播放列表并从当前索引开始 */
+    private void playBgMusic() {
+        refreshPlaylist();
+        if (musicPlaylist.isEmpty()) {
+            stopBgMusic();
+            refreshMusicRow();
+            return;
+        }
+        playIndex(musicIndex < 0 ? 0 : musicIndex);
+    }
+
+    /** 游戏联动（启动）：按设置自动开始播放，或自动暂停背景音乐 */
+    private void pauseForGame() {
+        if (musicPlayOnLaunch) {
+            // 游戏启动后自动开始播放
+            if (bgPlayer == null) {
+                playBgMusic();
+            } else if (bgPlayer.getStatus() == javafx.scene.media.MediaPlayer.Status.PAUSED) {
+                bgPlayer.play();
+                musicPauseByGame = false;
+                smtcSync(SmtcBridge.STATUS_PLAYING);
+                refreshMusicRow();
+                log("游戏已启动，背景音乐自动开始播放");
+            }
+        } else if (musicPauseOnLaunch && bgPlayer != null
+                && bgPlayer.getStatus() == javafx.scene.media.MediaPlayer.Status.PLAYING) {
+            bgPlayer.pause();
+            musicPauseByGame = true;
+            smtcSync(SmtcBridge.STATUS_PAUSED);
+            refreshMusicRow();
+            log("游戏已启动，背景音乐已暂停");
+        }
+    }
+
+    /** 游戏联动（退出）：按设置自动暂停，或恢复因游戏暂停的背景音乐 */
+    private void resumeAfterGame() {
+        if (musicPlayOnLaunch) {
+            if (bgPlayer != null
+                    && bgPlayer.getStatus() == javafx.scene.media.MediaPlayer.Status.PLAYING) {
+                bgPlayer.pause();
+                smtcSync(SmtcBridge.STATUS_PAUSED);
+                refreshMusicRow();
+                log("游戏已退出，背景音乐已暂停");
+            }
+            return;
+        }
+        if (musicPauseByGame) {
+            musicPauseByGame = false;
+            if (bgPlayer != null
+                    && bgPlayer.getStatus() == javafx.scene.media.MediaPlayer.Status.PAUSED) {
+                bgPlayer.play();
+                smtcSync(SmtcBridge.STATUS_PLAYING);
+                refreshMusicRow();
+                log("游戏已退出，背景音乐继续播放");
+            }
+        }
+    }
+
+    /* ==================== SMTC 系统媒体控制 ==================== */
+
+    /** 懒初始化 SMTC 桥：首次播放时窗口已显示；无窗口可重试，init 失败只试一次 */
+    private void smtcEnsure() {
+        if (smtc != null || smtcTried) return;
+        if (mainStage == null || !mainStage.isShowing()) return;
+        long hwnd = SmtcBridge.findTopLevelHwnd();
+        if (hwnd == 0) return;
+        SmtcBridge b = new SmtcBridge();
+        if (b.init(hwnd, cmd -> Platform.runLater(() -> onSmtcButton(cmd)))) {
+            smtc = b;
+            log("系统媒体控制（SMTC）已接入，可在系统媒体浮窗控制背景音乐");
+        } else {
+            smtcTried = true;
+            log("SMTC 接入失败（背景音乐功能不受影响）");
+        }
+    }
+
+    /** 系统媒体浮窗按钮 → 播放器控制（MediaPlaybackCommand：0=Play 1=Pause 2=Stop 6=Next 7=Previous） */
+    private void onSmtcButton(int cmd) {
+        switch (cmd) {
+            case 0 -> {   // Play
+                if (bgPlayer == null) playBgMusic();
+                else if (bgPlayer.getStatus() == javafx.scene.media.MediaPlayer.Status.PAUSED) {
+                    bgPlayer.play();
+                    musicPauseByGame = false;
+                    smtcSync(SmtcBridge.STATUS_PLAYING);
+                    refreshMusicRow();
+                }
+            }
+            case 1 -> pauseBgMusic();     // Pause
+            case 2 -> {                   // Stop
+                stopBgMusic();
+                smtcSync(SmtcBridge.STATUS_STOPPED);
+                refreshMusicRow();
+            }
+            case 6 -> nextMusic();        // Next
+            case 7 -> prevMusic();        // Previous
+            default -> { }
+        }
+    }
+
+    /** 同步播放状态与曲目元数据到系统媒体浮窗 */
+    private void smtcSync(int status) {
+        smtcEnsure();
+        if (smtc == null) return;
+        smtc.setStatus(status);
+        if (status == SmtcBridge.STATUS_PLAYING
+                && musicIndex >= 0 && musicIndex < musicPlaylist.size()) {
+            String t = musicPlaylist.get(musicIndex).getFileName().toString();
+            int dot = t.lastIndexOf('.');
+            if (dot > 0) t = t.substring(0, dot);
+            smtc.updateMeta(t, "YHCL");
+        }
+    }
+
+    /** 右下角音乐圆球（PCL 式）：♪ 播放中 / ▶ 已暂停，点击切换播放暂停；无音乐时隐藏 */
+    private StackPane buildMusicBall() {
+        musicBallIcon = new Label("▶");
+        musicBallIcon.setStyle("-fx-text-fill: white; -fx-font-size: 34px; -fx-font-weight: bold;");
+        StackPane ball = new StackPane(musicBallIcon);
+        ball.getStyleClass().add("download-ball");
+        ball.setMinSize(58, 58);
+        ball.setPrefSize(58, 58);
+        ball.setMaxSize(58, 58);
+        ball.setCursor(Cursor.HAND);
+        ball.setOnMouseClicked(e -> toggleMusicPlay());
+        Tooltip.install(ball, new Tooltip("播放 / 暂停背景音乐"));
+        ball.setVisible(!musicDir.isBlank() || !musicFile.isBlank());
+        return ball;
+    }
+
+    /** 圆球点击：播放中→暂停；暂停→续播；空→开始播放 */
+    private void toggleMusicPlay() {
+        if (bgPlayer != null && bgPlayer.getStatus() == javafx.scene.media.MediaPlayer.Status.PLAYING) {
+            pauseBgMusic();
+        } else if (bgPlayer != null && bgPlayer.getStatus() == javafx.scene.media.MediaPlayer.Status.PAUSED) {
+            bgPlayer.play();
+            musicPauseByGame = false;
+            smtcSync(SmtcBridge.STATUS_PLAYING);
+            refreshMusicRow();
+        } else {
+            playBgMusic();
+        }
+    }
+
+    /** 暂停背景音乐（保留进度，可继续播放） */
+    private void pauseBgMusic() {
+        if (bgPlayer != null) {
+            bgPlayer.pause();
+            smtcSync(SmtcBridge.STATUS_PAUSED);
+            refreshMusicRow();
+        }
+    }
+
+    /** 停止并释放播放器 */
+    private void stopBgMusic() {
+        if (bgPlayer != null) {
+            try { bgPlayer.stop(); } catch (Exception ignored) { }
+            try { bgPlayer.dispose(); } catch (Exception ignored) { }
+            bgPlayer = null;
+        }
+    }
+
+    /** 红色警告确认弹窗（PCL 式：红色「警告」标题 + 红分隔线 + 正文 + 确定/取消）；点确定返回 true */
+    private boolean confirmWarning(String message) {
+        javafx.scene.control.Dialog<Boolean> dlg = new javafx.scene.control.Dialog<>();
+        if (mainStage != null) dlg.initOwner(mainStage);
+        Label t = new Label("警告");
+        t.setStyle("-fx-font-size: 21px; -fx-font-weight: bold; -fx-text-fill: #e5484d;");
+        javafx.scene.layout.Region sep = new javafx.scene.layout.Region();
+        sep.setPrefHeight(2);
+        sep.setMaxWidth(Double.MAX_VALUE);
+        sep.setStyle("-fx-background-color: #e5484d;");
+        Label m = new Label(message);
+        m.setWrapText(true);
+        m.setStyle("-fx-font-size: 14px; -fx-text-fill: #333333;");
+        javafx.scene.control.Button ok = new javafx.scene.control.Button("确定");
+        ok.setStyle("-fx-background-color: white; -fx-border-color: #e5484d; -fx-border-width: 1.5;"
+                + " -fx-text-fill: #e5484d; -fx-background-radius: 6; -fx-border-radius: 6; -fx-padding: 6 24;");
+        javafx.scene.control.Button cancel = new javafx.scene.control.Button("取消");
+        cancel.setStyle("-fx-background-color: white; -fx-border-color: #cccccc; -fx-border-width: 1;"
+                + " -fx-text-fill: #333333; -fx-background-radius: 6; -fx-border-radius: 6; -fx-padding: 6 24;");
+        ok.setOnAction(e -> { dlg.setResult(Boolean.TRUE); dlg.close(); });
+        cancel.setOnAction(e -> { dlg.setResult(Boolean.FALSE); dlg.close(); });
+        javafx.scene.layout.HBox btns = new javafx.scene.layout.HBox(10, ok, cancel);
+        btns.setAlignment(Pos.CENTER_RIGHT);
+        javafx.scene.layout.VBox box = new javafx.scene.layout.VBox(14, t, sep, m, btns);
+        box.setPadding(new javafx.geometry.Insets(24, 28, 20, 28));
+        box.setPrefWidth(470);
+        dlg.getDialogPane().setContent(box);
+        dlg.getDialogPane().getButtonTypes().clear();   // 去掉默认按钮，只留自定义确定/取消
+        dlg.getDialogPane().setStyle("-fx-background-color: white; -fx-background-radius: 14;");
+        var r = dlg.showAndWait();
+        return Boolean.TRUE.equals(r);
+    }
+
+    /** 清空背景音乐：红色警告确认后删除音乐文件并清空配置 */
+    private void onRemoveMusic() {
+        if (!confirmWarning("即将删除背景音乐文件夹中的所有文件。\n此操作不可撤销，是否确定？")) return;
+        stopBgMusic();
+        int deleted = 0;
+        // 文件夹模式：删除文件夹内全部音频文件
+        if (!musicDir.isBlank()) {
+            Path d = Path.of(musicDir);
+            if (Files.isDirectory(d)) {
+                try (var s = Files.list(d)) {
+                    for (Path f : s.toList()) {
+                        if (Files.isRegularFile(f) && isMusicFile(f)) {
+                            try { Files.delete(f); deleted++; } catch (Exception ignored) { }
+                        }
+                    }
+                } catch (Exception ignored) { }
+            }
+        }
+        // 单曲模式：删除导入到 YHCL/music/ 的文件
+        if (!musicFile.isBlank()) {
+            try { if (Files.deleteIfExists(Path.of(musicFile))) deleted++; } catch (Exception ignored) { }
+        }
+        musicFile = "";
+        musicDir = "";
+        musicIndex = 0;
+        musicPauseByGame = false;
+        saveConfig();
+        refreshPlaylist();
+        smtcSync(SmtcBridge.STATUS_STOPPED);
+        refreshMusicRow();
+        log("背景音乐已清空（删除 " + deleted + " 个音乐文件）");
+    }
+
+    /** 刷新音乐卡片控件状态（rebuildUI 后控件为 null 时跳过） */
+    private void refreshMusicRow() {
+        if (musicFileLb != null) {
+            if (!musicDir.isBlank()) {
+                musicFileLb.setText(Path.of(musicDir).getFileName().toString()
+                        + "（" + musicPlaylist.size() + " 首）");
+            } else if (!musicFile.isBlank()) {
+                musicFileLb.setText(Path.of(musicFile).getFileName().toString());
+            } else {
+                musicFileLb.setText("未选择音乐");
+            }
+        }
+        if (musicStatusLb != null) {
+            if (bgPlayer != null && musicIndex >= 0 && musicIndex < musicPlaylist.size()) {
+                boolean playing = bgPlayer.getStatus() == javafx.scene.media.MediaPlayer.Status.PLAYING;
+                musicStatusLb.setText((playing ? "播放中" : "已暂停") + " · " + (musicIndex + 1) + "/"
+                        + musicPlaylist.size() + " · " + musicPlaylist.get(musicIndex).getFileName());
+            } else {
+                musicStatusLb.setText(musicPlaylist.isEmpty() ? ""
+                        : (musicIndex >= 0 ? (musicIndex + 1) : 0) + "/" + musicPlaylist.size());
+            }
+        }
+        if (musicBall != null && musicBallIcon != null) {
+            // 无背景音乐配置时圆球不出现
+            boolean hasMusic = !musicDir.isBlank() || !musicFile.isBlank();
+            musicBall.setVisible(hasMusic);
+            if (hasMusic) {
+                boolean playing = bgPlayer != null
+                        && bgPlayer.getStatus() == javafx.scene.media.MediaPlayer.Status.PLAYING;
+                musicBallIcon.setText(playing ? "♪" : "▶");
+                musicBallIcon.setStyle("-fx-text-fill: white; -fx-font-size: "
+                        + (playing ? 30 : 34) + "px; -fx-font-weight: bold;");
+            }
+        }
+        if (musicVolSlider != null && !musicVolSlider.isValueChanging()) {
+            musicVolSlider.setValue(Math.round(musicVolume * 100));
+        }
     }
 
     /** 应用自定义背景图：成功显示图+蒙版并隐藏光斑，失败回退默认 */
@@ -1910,7 +2714,7 @@ public final class App extends Application {
             bgThumb.setImage(new Image(Path.of(customBgFile).toUri().toString()));
             bgThumb.setVisible(true);
             bgThumb.setManaged(true);
-            if (bgNote != null) bgNote.setText("已设置：" + Path.of(customBgFile).getFileName());
+            if (bgNote != null) bgNote.setText(I18n.t("已设置：") + Path.of(customBgFile).getFileName());
         } else {
             bgThumb.setImage(null);
             bgThumb.setVisible(false);
@@ -2034,7 +2838,8 @@ public final class App extends Application {
         icon.setStyle("-fx-background-color: " + color + ";");
         icon.setPrefSize(38, 38);
 
-        Label name = new Label(verDisplay(id));
+        String note = verNotes.getOrDefault(id, "");
+        Label name = new Label(verDisplay(id) + (note.isBlank() ? "" : " · " + note));
         name.getStyleClass().add("ver-row-name");
         String mcVer = broken ? null : mc.getMcVersion(id);
         Label sub = new Label(broken ? "安装不完整：缺少版本定义，无法启动"
@@ -2080,10 +2885,24 @@ public final class App extends Application {
             onDeleteVersion(id);
         });
 
-        HBox row = new HBox(12, icon, text, del);
+        // 悬停复制 / 备注按钮（与垃圾桶同款显隐节奏）
+        StackPane dup = hoverIconBtn("⧉", e -> {
+            e.consume();
+            onDuplicateVersion(id);
+        });
+        StackPane noteBtn = hoverIconBtn("✎", e -> {
+            e.consume();
+            onEditVerNote(id);
+        });
+
+        HBox row = new HBox(12, icon, text, dup, noteBtn, del);
         row.setAlignment(Pos.CENTER_LEFT);
         row.getStyleClass().add("ver-row");
         row.hoverProperty().addListener((o, was, hover) -> {
+            dup.setVisible(hover);
+            dup.setManaged(hover);
+            noteBtn.setVisible(hover);
+            noteBtn.setManaged(hover);
             del.setVisible(hover);
             del.setManaged(hover);
         });
@@ -2100,6 +2919,141 @@ public final class App extends Application {
         return row;
     }
 
+    /** 版本行悬停小按钮：文字图标，hover 变灰底；显隐由行 hover 统一控制 */
+    private StackPane hoverIconBtn(String glyph, javafx.event.EventHandler<javafx.scene.input.MouseEvent> click) {
+        Label ic = new Label(glyph);
+        ic.setStyle("-fx-font-size: 14px;");
+        StackPane b = new StackPane(ic);
+        final String base = "-fx-background-radius: 10px; -fx-padding: 7 12 7 12;";
+        final String hover = "-fx-background-color: rgba(128,128,128,0.45); -fx-background-radius: 10px; -fx-padding: 7 12 7 12;";
+        b.setStyle(base);
+        b.setCursor(Cursor.HAND);
+        b.setVisible(false);
+        b.setManaged(false);
+        b.setOnMouseEntered(e -> b.setStyle(hover));
+        b.setOnMouseExited(e -> b.setStyle(base));
+        b.setOnMouseClicked(click);
+        return b;
+    }
+
+    /** 复制版本：后台整目录复制（json id / jar 同步改名），完成后刷新列表 */
+    private void onDuplicateVersion(String id) {
+        showToast("正在复制版本「" + id + "」…", false);
+        pool.submit(() -> {
+            try {
+                String newId = mc.duplicateVersion(id);
+                Platform.runLater(() -> {
+                    refreshInstalled();
+                    refreshVerSelPage();
+                    showToast("已复制：" + id + " → " + newId, false);
+                    log("复制版本：" + id + " → " + newId);
+                });
+            } catch (Exception ex) {
+                Platform.runLater(() -> showToast("复制失败：" + ex.getMessage(), true));
+            }
+        });
+    }
+
+    /** 编辑版本备注：输入框写入 verNotes（空文本=清除备注），刷新列表即时显示 */
+    private void onEditVerNote(String id) {
+        javafx.scene.control.TextInputDialog dlg = new javafx.scene.control.TextInputDialog(verNotes.getOrDefault(id, ""));
+        dlg.setTitle("版本备注");
+        dlg.setHeaderText("为「" + id + "」设置备注");
+        dlg.setContentText("备注（留空清除）：");
+        dlg.showAndWait().ifPresent(text -> {
+            String v = text == null ? "" : text.trim();
+            if (v.isBlank()) verNotes.remove(id);
+            else verNotes.put(id, v);
+            saveConfig();
+            refreshVerSelPage();
+        });
+    }
+
+    /** 内置更新日志（新版本在顶部追加；与 Launcher.VERSION 对齐） */
+    private static final String CHANGELOG = """
+            v0.1.7beta（当前）
+            · 新增：皮肤创作页（64×64 像素编辑器，平面 / 3D 预览切换，导入导出）
+            · 新增：PCL2 风格过渡动画（页面错峰入场、旧页淡出、导航滑块、按钮按压、提示条）
+            · 新增：背景音乐（本地音频播放、音量 / 随机 / 循环、系统媒体浮窗 SMTC）
+            · 新增：游戏音乐联动（启动播放·退出暂停，或启动暂停·退出播放）
+            · 优化：自定义背景图按比例适配窗口（不再按图片原始像素拉伸）
+            · 优化：设置页背景音乐区统一为玻璃卡片风格
+
+            v0.1.6beta
+            · 新增：联机页「我的服务器」——Motd / 在线人数 / 延迟实时查询
+            · 新增：游戏管理页（截图 + 存档双页签）：世界打开 / 备份 zip / 删除
+            · 新增：Mod 更新检查（Modrinth 哈希比对，过滤当前游戏版本）
+            · 新增：一键修复游戏文件（全量 SHA1 校验，缺损自动补下）
+            · 新增：版本复制（整目录复制，json / jar 同步改名）
+            · 新增：版本备注（版本列表行内编辑与显示）
+            · 新增：设置备份导出 / 导入（单文件，导入前自动留备份）
+            · 新增：界面语言切换（中 / 英 / 日，重启生效）
+            · 优化：主页卡片纵向压缩，一屏展示、滚轮不再滑动
+            · 优化：JVM 原生开屏图，双击瞬间即有画面
+
+            v0.1.5beta
+            · 智能测速下载源（双源实测自动选最快）
+            · 启动环境体检（六项毫秒级本地检查）
+            · 启动器自更新（Gitee 优先 / GitHub 回退）
+
+            v0.1.4beta
+            · 开屏动画与玻璃拟态外观
+            · 背景图主色提取、文字对比色自动翻转
+            · Mod / 整合包 / 光影 / 材质双源下载与收藏
+            """;
+
+    /** 更新日志弹窗（内置 changelog，公告机制的本地内容源） */
+    private void showChangelogDialog() {
+        javafx.scene.control.Alert a = new javafx.scene.control.Alert(javafx.scene.control.Alert.AlertType.INFORMATION);
+        a.setTitle("更新日志");
+        a.setHeaderText("YHCL v" + Launcher.VERSION + " 更新日志");
+        javafx.scene.control.TextArea ta = new javafx.scene.control.TextArea(CHANGELOG);
+        ta.setEditable(false);
+        ta.setWrapText(false);
+        ta.setPrefSize(520, 380);
+        ta.setStyle("-fx-font-family: 'Consolas', 'Microsoft YaHei UI', monospace; -fx-font-size: 12px;");
+        a.getDialogPane().setContent(ta);
+        a.showAndWait();
+    }
+
+    /** 导出设置备份：先落盘 config.json，再另存为用户选择的文件 */
+    private void onExportSettings(javafx.scene.Node owner) {
+        try {
+            saveConfig();
+            javafx.stage.FileChooser fc = new javafx.stage.FileChooser();
+            fc.setTitle("导出设置备份");
+            fc.getExtensionFilters().add(new javafx.stage.FileChooser.ExtensionFilter("YHCL 设置备份", "*.json"));
+            fc.setInitialFileName("yhcl-设置备份-" + java.time.LocalDate.now() + ".json");
+            java.io.File f = fc.showSaveDialog(owner.getScene() != null ? owner.getScene().getWindow() : null);
+            if (f == null) return;
+            Files.copy(CONFIG, f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            showToast("已导出设置备份：" + f.getName(), false);
+            log("导出设置备份：" + f.getPath());
+        } catch (Exception ex) {
+            showToast("导出失败：" + ex.getMessage(), true);
+        }
+    }
+
+    /** 导入设置备份：校验为合法配置后覆盖 config.json（旧配置留 .bak），重启启动器生效 */
+    private void onImportSettings(javafx.scene.Node owner) {
+        try {
+            javafx.stage.FileChooser fc = new javafx.stage.FileChooser();
+            fc.setTitle("导入设置备份");
+            fc.getExtensionFilters().add(new javafx.stage.FileChooser.ExtensionFilter("YHCL 设置备份", "*.json"));
+            java.io.File f = fc.showOpenDialog(owner.getScene() != null ? owner.getScene().getWindow() : null);
+            if (f == null) return;
+            // 先反序列化验证，坏文件不覆盖现有配置
+            mapper.readValue(f, Config.class);
+            if (Files.exists(CONFIG))
+                Files.copy(CONFIG, CONFIG.resolveSibling("config.json.bak"), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            Files.copy(f.toPath(), CONFIG, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            showToast("设置已导入，重启启动器后生效", false);
+            log("导入设置备份：" + f.getPath());
+        } catch (Exception ex) {
+            showToast("导入失败（不是有效的 YHCL 配置）：" + ex.getMessage(), true);
+        }
+    }
+
     /** 导入整合包：文件选择器 → 复用拖入整合包的安装管线 */
     private void onImportModpack(javafx.scene.Node owner) {
         FileChooser fc = new FileChooser();
@@ -2110,13 +3064,27 @@ public final class App extends Application {
     }
 
     /* ==================== 左侧导航 ==================== */
-    private VBox buildRail() {
+    private StackPane buildRail() {
         VBox rail = new VBox(10);
-        rail.getStyleClass().add("rail");
+        railBox = rail;
         rail.setPadding(new Insets(18, 12, 18, 12));
         rail.setPrefWidth(96);
         rail.setMinWidth(96);   // 菜单栏绝不允许被右侧内容压缩
         rail.setAlignment(Pos.TOP_CENTER);
+
+        // 选中滑块：垫在按钮下方的圆角色块，切换页面时滑动到新按钮位置（PCL2 导航药丸效果）
+        Region pill = new Region();
+        pill.getStyleClass().add("rail-pill");
+        pill.setMouseTransparent(true);
+        pill.setManaged(false);
+        pill.setOpacity(0);
+        railPill = pill;
+
+        StackPane railRoot = new StackPane(pill, rail);
+        railRoot.getStyleClass().add("rail");
+        railRoot.setPrefWidth(96);
+        railRoot.setMinWidth(96);
+        this.railRoot = railRoot;
 
         Label logoText = new Label("YH");
         StackPane logo = new StackPane(logoText);
@@ -2125,14 +3093,16 @@ public final class App extends Application {
 
         ToggleGroup g = new ToggleGroup();
         g.selectedToggleProperty().addListener((o, ov, nv) -> {
-            if (nv == null && ov != null) ov.setSelected(true);
+            if (nv == null && ov != null) { ov.setSelected(true); return; }
+            if (nv instanceof Node nb) animateRailPill(nb);
         });
-        ToggleButton home = railHome = railBtn("首页", g, true);
-        ToggleButton dl = railDl = railBtn("下载", g, false);
-        ToggleButton shots = railShots = railBtn("截图", g, false);
-        ToggleButton frp = railFrp = railBtn("联机", g, false);
-        ToggleButton sett = railSett = railBtn("设置", g, false);
-        ToggleButton logs = railLogs = railBtn("日志", g, false);
+        ToggleButton home = railHome = railBtn(I18n.t("首页"), g, true);
+        ToggleButton dl = railDl = railBtn(I18n.t("下载"), g, false);
+        ToggleButton shots = railShots = railBtn(I18n.t("游戏管理"), g, false);
+        ToggleButton skin = railSkin = railBtn(I18n.t("皮肤"), g, false);
+        ToggleButton frp = railFrp = railBtn(I18n.t("联机"), g, false);
+        ToggleButton sett = railSett = railBtn(I18n.t("设置"), g, false);
+        ToggleButton logs = railLogs = railBtn(I18n.t("日志"), g, false);
         home.setOnAction(e -> {
             showPage(homePage, "首页");
             detectLocalGameDir();
@@ -2150,6 +3120,7 @@ public final class App extends Application {
             showPage(shotsPage, "截图");
             refreshShots();   // 点开截图自动识别截图文件夹并加载截图
         });
+        skin.setOnAction(e -> showPage(skinPage, "皮肤"));
         frp.setOnAction(e -> {
             showPage(frpHubPage, "联机");
             refreshDownloadHubMcVersions();   // 进入联机模块时刷新游戏版本下拉（含 VoxLink 页目标版本）
@@ -2164,8 +3135,39 @@ public final class App extends Application {
 
         Region gap = new Region();
         gap.setPrefHeight(14);
-        rail.getChildren().addAll(logo, gap, home, dl, shots, frp, sett, logs, spacer, ver);
-        return rail;
+        rail.getChildren().addAll(logo, gap, home, dl, shots, skin, frp, sett, logs, spacer, ver);
+        return railRoot;
+    }
+
+    /** 选中滑块滑动到目标导航按钮：首次直接落位，之后 220ms 强平滑滑动（PCL2 导航高亮） */
+    private void animateRailPill(Node btn) {
+        if (railPill == null || railBox == null) return;
+        Bounds b = btn.getBoundsInParent();
+        if (b.getHeight() <= 1 || b.getWidth() <= 1) {
+            // 首帧尚未布局完成：等下一帧再量，最多重试 60 帧
+            int tries = railPill.getProperties().get("yhclPillTries") instanceof Integer i ? i : 0;
+            if (tries >= 60) return;
+            railPill.getProperties().put("yhclPillTries", tries + 1);
+            Platform.runLater(() -> animateRailPill(btn));
+            return;
+        }
+        railPill.getProperties().remove("yhclPillTries");
+        railPill.resizeRelocate(b.getMinX(), 0, b.getWidth(), b.getHeight());
+        railPill.setOpacity(1);
+        Object prev = railPill.getProperties().get(PILL_ANIM);
+        if (prev instanceof Animation a) a.stop();
+        double target = b.getMinY();
+        if (!railPillPlaced) {
+            railPill.setTranslateY(target);
+            railPillPlaced = true;
+            return;
+        }
+        Timeline tl = new Timeline(
+                new KeyFrame(Duration.ZERO, new KeyValue(railPill.translateYProperty(), railPill.getTranslateY())),
+                new KeyFrame(Duration.millis(220),
+                        new KeyValue(railPill.translateYProperty(), target, EASE_OUT_STRONG)));
+        railPill.getProperties().put(PILL_ANIM, tl);
+        tl.play();
     }
 
     private ToggleButton railBtn(String text, ToggleGroup g, boolean sel) {
@@ -2194,20 +3196,33 @@ public final class App extends Application {
 
     private void showPage(Pane page, String name) {
         Launcher.diag("showPage -> " + name);
-        crumb.setText(name);
+        setCrumb(name);
         // 页面常驻场景、仅切可见性：节点被摘出场景再挂回时，CSS 计算状态会被清空且约一半概率
         // 不再重算（卡片 padding/背景/字体回落默认，表现为"模块完全透明"），故不再 setAll 摘挂
+        // 先收掉上一轮未完成的出场动画并复位，避免快速连切时把当前页误隐藏
+        for (Node c : pageHolder.getChildren()) {
+            Object a = c.getProperties().remove(EXIT_ANIM);
+            if (a instanceof Animation an) an.stop();
+            c.setOpacity(1);
+            c.setTranslateY(0);
+        }
+        List<Node> exiting = new ArrayList<>();
         for (Node c : pageHolder.getChildren()) {
             if (c != page) {
-                c.setVisible(false);
-                c.setManaged(false);
+                if (c.isVisible()) exiting.add(c);
+                else c.setManaged(false);
             }
         }
         if (!pageHolder.getChildren().contains(page)) pageHolder.getChildren().add(page);
         page.setVisible(true);
         page.setManaged(true);
+        i18nDiagLeft = 30;   // 本轮漏翻诊断预算
+        translateTree(page);   // 页面按需入树：首次显示时补翻（构建时 t() 只覆盖部分文案，未入树页面全树翻译够不到）
         currentPage = page;
+        currentPageName = name;
         animateIn(page);
+        // 旧页面淡出 + 轻微上移（PCL2 切页时旧内容先退出，再让新页面入场）
+        for (Node c : exiting) fadeOutPage(c);
         syncRail(page);
         applyAdaptiveTextColors();   // 新页面背景上的文字跟随背景配色
         if (page == settingsPage) updateGlMemLabels();
@@ -2226,12 +3241,235 @@ public final class App extends Application {
         }
     }
 
+    /* ==================== 语言即时切换（重建 UI，无需重启） ==================== */
+
+    /** 切换界面语言：加载语言包 → 存配置 → 立即重建全部界面并恢复当前页 */
+    private void switchLanguage(String code) {
+        if (code == null || code.equals(uiLang)) return;
+        uiLang = code;
+        I18n.load(code);
+        saveConfig();
+        rebuildUI();
+        String name = "zh".equals(code) ? "中文" : "en".equals(code) ? "English" : "日本語";
+        showToast(I18n.t("界面语言") + "：" + name, false);
+        log("界面语言已切换：" + code);
+    }
+
+    /**
+     * 重建整棵 UI 树并换入同一 Scene（CSS/事件过滤器/滚轮加速全部保留）：
+     * 文案在构建时经 I18n.t() 求值，重建即完成翻译生效；配置经 loadConfig 回填新控件、背景图重新应用。
+     * 构建序列与 start() 保持同步——新增页面时两处都要加。
+     */
+    private void rebuildUI() {
+        String key = currentPageKey();
+        if (dlTicker != null) dlTicker.stop();
+        if (ballAutoHide != null) ballAutoHide.stop();
+        toast = null;          // toast 挂在旧 root 上，重建后在新 root 重新创建
+        toastAnim = null;
+        toastHide = null;
+
+        // ==== 与 start() 的构建序列保持同步 ====
+        homePage = buildHome();
+        versionsPage = buildVersions();
+        detailPage = buildDetail();
+        modDlPage = buildModDownload();
+        packModpack = new PackDl("modpack", "整合包", null);
+        packModpack.page = buildPackDownload(packModpack);
+        packShader = new PackDl("shader", "光影", "shaderpacks");
+        packShader.page = buildPackDownload(packShader);
+        packRes = new PackDl("resourcepack", "材质包", "resourcepacks");
+        packRes.page = buildPackDownload(packRes);
+        downloadHubPage = buildDownloadHub();
+        verSetPage = buildVerSettings();
+        verSelPage = buildVerSelPage();
+        downloadPage = buildDownloadPage();
+        frpPage = buildFrp();
+        directPage = buildDirect();
+        terraPage = buildTerra();
+        voxPage = buildVox();
+        frpHubPage = buildFrpHub();
+        shotsPage = buildShots();
+        skinPage = buildSkin();
+        settingsPage = buildSettings();
+        logsPage = buildLogs();
+
+        downloadBall = buildDownloadBall();
+        musicBall = buildMusicBall();
+        dlTicker = new Timeline(new KeyFrame(Duration.millis(400), e -> refreshDownload()));
+        dlTicker.setCycleCount(Animation.INDEFINITE);
+        ballAutoHide = new PauseTransition(Duration.seconds(6));
+        ballAutoHide.setOnFinished(e -> hideBall());
+
+        HBox content = new HBox(18, buildRail(), buildCenter());
+        content.setPadding(new Insets(6, 18, 18, 18));
+        HBox.setHgrow(content.getChildren().get(1), Priority.ALWAYS);
+
+        Pane titleBar = buildTitleBar(mainStage);
+        VBox shell = new VBox(titleBar, content);
+        shell.getStyleClass().add("shell");
+        VBox.setVgrow(content, Priority.ALWAYS);
+
+        bgLayer = new Pane();
+        bgLayer.getStyleClass().add("bg-image");
+        bgLayer.setVisible(false);
+        bgLayer.setManaged(false);
+        bgDim = new Pane();
+        bgDim.getStyleClass().add("bg-dim");
+        bgDim.setVisible(false);
+        bgDim.setManaged(false);
+        bgWrap = new StackPane(bgLayer, bgDim);
+        bgWrap.getStyleClass().add("bg-base");
+        bgClip = new Rectangle();
+        bgClip.setArcWidth(48);
+        bgClip.setArcHeight(48);
+        bgClip.widthProperty().bind(shell.widthProperty());
+        bgClip.heightProperty().bind(shell.heightProperty());
+        bgClip.layoutXProperty().bind(shell.layoutXProperty());
+        bgClip.layoutYProperty().bind(shell.layoutYProperty());
+        bgWrap.setClip(bgClip);
+
+        bgTint = new Pane();
+        bgTint.setMouseTransparent(true);
+        bgTint.setVisible(false);
+        bgTint.setManaged(false);
+
+        StackPane root = new StackPane(bgWrap, bgTint, shell, downloadBall, musicBall);
+        StackPane.setAlignment(downloadBall, Pos.BOTTOM_RIGHT);
+        StackPane.setAlignment(musicBall, Pos.BOTTOM_RIGHT);
+        StackPane.setMargin(shell, new Insets(10));
+        StackPane.setMargin(downloadBall, new Insets(0, 34, 34, 0));
+        StackPane.setMargin(musicBall, new Insets(0, 34, 34, 0));
+
+        rootPane = root;
+        hardenComboPopups(root);
+        installPressAnim(root);
+        // 语言切换不重播开屏动画（splashLayer 保持已结束状态，不加入新 root）
+
+        Rectangle tintClip = new Rectangle();
+        tintClip.setArcWidth(48);
+        tintClip.setArcHeight(48);
+        tintClip.widthProperty().bind(shell.widthProperty());
+        tintClip.heightProperty().bind(shell.heightProperty());
+        tintClip.layoutXProperty().bind(shell.layoutXProperty());
+        tintClip.layoutYProperty().bind(shell.layoutYProperty());
+        bgTint.setClip(tintClip);
+        // ==== 构建序列结束 ====
+
+        adaptiveTextStyles.clear();   // 旧树的文字接管记录作废
+        mainScene.setRoot(root);      // 同一 Scene 换根：CSS/诊断过滤器/滚轮加速/拖入安装全部保留
+
+        loadConfig();                 // 配置回填新控件 + 背景图重新应用到新 bgLayer
+        refreshInstalled();           // 版本列表回填并恢复选中
+        showPage(pageByKey(key), currentPageName);
+        i18nDiagLeft = 100;
+        translateTree(rootPane);      // 全树按语言包翻译（未命中词条保持原文）
+        Platform.runLater(this::scheduleGlassRefresh);
+    }
+
+    /** 当前页面 → 稳定标识（对象身份比较；重建后字段已指向新实例，故须在重建前调用） */
+    private String currentPageKey() {
+        Pane p = currentPage;
+        if (p == null) return "home";
+        if (p == settingsPage) return "settings";
+        if (p == logsPage) return "logs";
+        if (p == verSelPage) return "versel";
+        if (p == verSetPage) return "verset";
+        if (p == shotsPage) return "shots";
+        if (p == skinPage) return "skin";
+        if (p == frpPage) return "frp";
+        if (p == frpHubPage) return "frphub";
+        if (p == directPage) return "direct";
+        if (p == terraPage) return "terra";
+        if (p == voxPage) return "vox";
+        if (p == downloadPage) return "dl";
+        if (p == downloadHubPage) return "dlhub";
+        if (p == modDlPage) return "moddl";
+        if (p == detailPage) return "detail";
+        if (p == versionsPage) return "versions";
+        if (packModpack != null && p == packModpack.page) return "pack-modpack";
+        if (packShader != null && p == packShader.page) return "pack-shader";
+        if (packRes != null && p == packRes.page) return "pack-res";
+        return "home";
+    }
+
+    /** 稳定标识 → 重建后的新页面对象 */
+    private Pane pageByKey(String k) {
+        if (k == null) return homePage;
+        return switch (k) {
+            case "settings" -> settingsPage;
+            case "logs" -> logsPage;
+            case "versel" -> verSelPage;
+            case "verset" -> verSetPage;
+            case "shots" -> shotsPage;
+            case "skin" -> skinPage;
+            case "frp" -> frpPage;
+            case "frphub" -> frpHubPage;
+            case "direct" -> directPage;
+            case "terra" -> terraPage;
+            case "vox" -> voxPage;
+            case "dl" -> downloadPage;
+            case "dlhub" -> downloadHubPage;
+            case "moddl" -> modDlPage;
+            case "detail" -> detailPage;
+            case "versions" -> versionsPage;
+            case "pack-modpack" -> packModpack != null ? packModpack.page : homePage;
+            case "pack-shader" -> packShader != null ? packShader.page : homePage;
+            case "pack-res" -> packRes != null ? packRes.page : homePage;
+            default -> homePage;
+        };
+    }
+
+    /**
+     * 全树文字翻译：界面构建完成后按语言包统一查表——Label/Button/CheckBox 等标签文本与输入框提示文字，
+     * 命中词条即替换，未命中保持原文；只翻展示文本，绝不碰用户输入内容（用户名/路径/备注等 value）。
+     */
+    private void translateTree(Node n) {
+        if (n instanceof Labeled l && l.getText() != null && !l.getText().isBlank()) {
+            String tr = I18n.t(l.getText());
+            if (!tr.equals(l.getText())) l.setText(tr);
+            else if (i18nDiagLeft > 0 && !"zh".equals(I18n.lang())
+                    && hasChinese(l.getText()) && !I18n.knownValue(l.getText())) {
+                i18nDiagLeft--;
+                Launcher.diag("i18n-miss: " + l.getText());
+            }
+        }
+        if (n instanceof javafx.scene.control.TextField tf) {
+            if (tf.getPromptText() != null && !tf.getPromptText().isBlank()) {
+                String tr = I18n.t(tf.getPromptText());
+                if (!tr.equals(tf.getPromptText())) tf.setPromptText(tr);
+            }
+        } else if (n instanceof javafx.scene.control.ComboBox<?> cb) {
+            if (cb.getPromptText() != null && !cb.getPromptText().isBlank()) {
+                String tr = I18n.t(cb.getPromptText());
+                if (!tr.equals(cb.getPromptText())) cb.setPromptText(tr);
+            }
+            // 虚拟化视图的 placeholder 不在 children 递归路径里，单独翻译
+            if (cb.getPlaceholder() instanceof Node ph) translateTree(ph);
+        }
+        if (n instanceof javafx.scene.control.ListView<?> lv && lv.getPlaceholder() instanceof Node ph) {
+            translateTree(ph);
+        }
+        if (n instanceof javafx.scene.Parent p) {
+            for (Node c : p.getChildrenUnmodifiable()) translateTree(c);
+        }
+    }
+
+    /** 是否含 CJK 汉字（漏翻诊断过滤：路径/英文动态文本不记） */
+    private static boolean hasChinese(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= 0x4E00 && c <= 0x9FFF) return true;
+        }
+        return false;
+    }
+
     /** 左侧导航高亮实时跟随右侧页面：二级页面归到所属分区 */
     private void syncRail(Pane page) {
         ToggleButton b;
         if (page == downloadHubPage || page == modDlPage || page == downloadPage
                 || page == versionsPage || page == detailPage) b = railDl;
         else if (page == shotsPage) b = railShots;
+        else if (page == skinPage) b = railSkin;
         else if (page == frpHubPage || page == frpPage || page == directPage
                 || page == terraPage || page == voxPage) b = railFrp;
         else if (page == settingsPage) b = railSett;
@@ -2243,33 +3481,281 @@ public final class App extends Application {
         }
     }
 
-    /** 页面入场动画：淡入 + 轻微上滑（220ms）。只做入场，出场瞬切。 */
+    /* ==================== 开屏动画 ==================== */
+
+    /** 开屏层：logo + 名称 + 版本 + 提示，居中盖住初始化期间的空界面（与 shell 同 margin/圆角） */
+    private StackPane buildSplash() {
+        Image img = loadLogo("/logo-256.png");
+        List<Node> kids = new ArrayList<>();
+        if (img != null) {
+            ImageView v = new ImageView(img);
+            v.setFitWidth(96);
+            v.setFitHeight(96);
+            v.setPreserveRatio(true);
+            v.getStyleClass().add("splash-logo");
+            kids.add(v);
+        }
+        Label title = new Label("YHCL");
+        title.getStyleClass().add("splash-title");
+        Label ver = new Label("v" + Launcher.VERSION);
+        ver.getStyleClass().add("splash-ver");
+        Label hint = new Label("启动中…");
+        hint.getStyleClass().add("splash-hint");
+        kids.add(title);
+        kids.add(ver);
+        kids.add(hint);
+        VBox box = new VBox(14, kids.toArray(new Node[0]));
+        box.setAlignment(Pos.CENTER);
+        StackPane splash = new StackPane(box);
+        splash.getStyleClass().add("splash");
+        StackPane.setAlignment(box, Pos.CENTER);
+        StackPane.setMargin(splash, new Insets(10));   // 与 shell 同 margin，圆角外四角保持窗口透明
+        return splash;
+    }
+
+    /** 开屏入场：logo 缩放淡入（轻回弹）+ 名称/版本/提示错峰上浮，播完回调 onDone（FX 线程） */
+    private void playSplashIn(Runnable onDone) {
+        // JavaFX 开屏层已就绪，关闭 JVM 原生开屏（MANIFEST Splash-Screen-Image，双击瞬间显示的那张）
+        try {
+            java.awt.SplashScreen nativeSplash = java.awt.SplashScreen.getSplashScreen();
+            if (nativeSplash != null) nativeSplash.close();
+        } catch (Throwable ignored) { }
+        Node logo = splashLayer.lookup(".splash-logo");
+        Node title = splashLayer.lookup(".splash-title");
+        Node ver = splashLayer.lookup(".splash-ver");
+        Node hint = splashLayer.lookup(".splash-hint");
+        List<Animation> list = new ArrayList<>();
+        if (logo != null) {
+            logo.setOpacity(0);
+            logo.setScaleX(0.92);
+            logo.setScaleY(0.92);
+            FadeTransition ft = new FadeTransition(Duration.millis(450), logo);
+            ft.setToValue(1);
+            ft.setInterpolator(EASE_OUT_BACK);
+            ScaleTransition st = new ScaleTransition(Duration.millis(450), logo);
+            st.setToX(1);
+            st.setToY(1);
+            st.setInterpolator(EASE_OUT_BACK);
+            list.add(ft);
+            list.add(st);
+        }
+        int i = 0;
+        for (Node x : new Node[]{title, ver, hint}) {
+            if (x == null) continue;
+            int d = 150 + i * 90;
+            x.setOpacity(0);
+            x.setTranslateY(14);
+            FadeTransition ft = new FadeTransition(Duration.millis(300), x);
+            ft.setToValue(1);
+            ft.setDelay(Duration.millis(d));
+            ft.setInterpolator(EASE_OUT_MIDDLE);
+            TranslateTransition tt = new TranslateTransition(Duration.millis(300), x);
+            tt.setFromY(14);
+            tt.setToY(0);
+            tt.setDelay(Duration.millis(d));
+            tt.setInterpolator(EASE_OUT_BACK);
+            list.add(ft);
+            list.add(tt);
+            i++;
+        }
+        if (list.isEmpty()) { onDone.run(); return; }
+        ParallelTransition pt = new ParallelTransition(list.toArray(new Animation[0]));
+        pt.setOnFinished(e -> onDone.run());
+        pt.play();
+    }
+
+    /** 开屏出场：整层柔和淡出 + 轻微上移，与主页入场动画交叉，完成后移出节点树并回调 */
+    private void playSplashOut(Runnable onDone) {
+        splashLayer.setMouseTransparent(true);   // 交接期放行点击
+        FadeTransition ft = new FadeTransition(Duration.millis(350), splashLayer);
+        ft.setToValue(0);
+        ft.setInterpolator(EASE_OUT_MIDDLE);
+        TranslateTransition tt = new TranslateTransition(Duration.millis(350), splashLayer);
+        tt.setToY(-10);
+        tt.setInterpolator(EASE_OUT_MIDDLE);
+        ParallelTransition pt = new ParallelTransition(ft, tt);
+        pt.setOnFinished(e -> onDone.run());
+        pt.play();
+    }
+
+    /**
+     * 页面入场动画：PCL2 风格逐元素错峰入场（对齐开源仓库 MyPageRight.vb TriggerEnterAnimation）。
+     * 每个顶层元素：从上方 16px、透明开始 → 100ms 淡入（Weak）；350ms 回弹下滑归位（OutBack）；
+     * 相邻元素间隔 25ms，形成从左到右/从上到下的层叠感。出场仍为瞬切。
+     */
     private void animateIn(Node n) {
         if (pageAnim != null) {
             pageAnim.stop();
             resetNode(animNode);   // stop 不触发 onFinished，须手动复位防残影
+            resetAnimKids();
         }
-        n.setOpacity(0);
-        n.setTranslateY(12);
-        applyGlassStyle();   // 先按最终位置铺好玻璃，动画期间不再改动（画布随卡片一起动）
-        // 整页含大量圆角/投影，动画期间逐帧重绘代价大：缓存成纹理只栅格化一次
-        n.setCache(true);
-        n.setCacheHint(CacheHint.SPEED);
-        FadeTransition ft = new FadeTransition(Duration.millis(220), n);
-        ft.setToValue(1);
-        ft.setInterpolator(Interpolator.EASE_OUT);
-        TranslateTransition tt = new TranslateTransition(Duration.millis(220), n);
-        tt.setToY(0);
-        tt.setInterpolator(Interpolator.EASE_OUT);
-        ParallelTransition pt = new ParallelTransition(ft, tt);
+        n.setOpacity(1);
+        n.setTranslateY(0);
+        n.setCache(false);
+        n.setCacheHint(CacheHint.DEFAULT);
+        // 先按最终布局铺好玻璃：动画期间元素整体平移/淡入，不再重算玻璃（画布随卡片一起动）
+        applyGlassStyle();
+        List<Animation> list = new ArrayList<>();
+        // 基础延迟 50ms：让旧页面先淡出，避免新旧内容在同一位置叠字（PCL2 先退后进）
+        int delay = 50;
+        if (n instanceof Pane page) {
+            for (Node c : page.getChildren()) {
+                if (!c.isVisible() || !c.isManaged() || c.getOpacity() <= 0.01) continue;
+                // 逐元素缓存成纹理：位移/透明度只做合成，不逐帧重绘文字与圆角
+                c.setCache(true);
+                c.setCacheHint(CacheHint.SPEED);
+                c.setOpacity(0);
+                c.setTranslateY(-16);
+                animKids.add(c);
+                // 淡入与位移近乎同时收尾（260/320）：先亮后落的长脱节是"不丝滑"主因
+                FadeTransition ft = new FadeTransition(Duration.millis(260), c);
+                ft.setToValue(1);
+                ft.setDelay(Duration.millis(delay));
+                ft.setInterpolator(EASE_OUT_MIDDLE);
+                TranslateTransition tt = new TranslateTransition(Duration.millis(320), c);
+                tt.setFromY(-16);
+                tt.setToY(0);
+                tt.setDelay(Duration.millis(delay));
+                tt.setInterpolator(EASE_OUT_BACK);
+                list.add(ft);
+                list.add(tt);
+                delay = Math.min(delay + 25, 340);
+            }
+        }
+        if (list.isEmpty()) {
+            // 空页面兜底：整页淡入
+            n.setOpacity(0);
+            FadeTransition ft = new FadeTransition(Duration.millis(220), n);
+            ft.setToValue(1);
+            ft.setDelay(Duration.millis(50));
+            ft.setInterpolator(EASE_OUT_MIDDLE);
+            list.add(ft);
+        }
+        ParallelTransition pt = new ParallelTransition(list.toArray(new Animation[0]));
         pt.setOnFinished(e -> {
+            resetAnimKids();
             resetNode(n);
             if (pageAnim == pt) { pageAnim = null; animNode = null; }
-            applyGlassStyle();   // 动画位移归零后校正玻璃背景（缓存命中时零开销）
+            applyGlassStyle();   // 动画归位后校正玻璃背景（缓存命中时零开销）
         });
         pageAnim = pt;
         animNode = n;
         pt.play();
+    }
+
+    /** 旧页面出场：130ms 柔和淡出 + 轻微上移，与新页入场前 50ms 形成交叉溶解重叠（PCL2 切页退出过渡） */
+    private void fadeOutPage(Node old) {
+        if (old == null || !old.isVisible()) return;
+        old.setOpacity(1);
+        old.setTranslateY(0);
+        FadeTransition ft = new FadeTransition(Duration.millis(130), old);
+        ft.setToValue(0);
+        ft.setInterpolator(EASE_OUT_MIDDLE);
+        TranslateTransition tt = new TranslateTransition(Duration.millis(130), old);
+        tt.setToY(-8);
+        tt.setInterpolator(EASE_OUT_MIDDLE);
+        ParallelTransition pt = new ParallelTransition(ft, tt);
+        pt.setOnFinished(e -> {
+            old.getProperties().remove(EXIT_ANIM);
+            if (old != currentPage) {   // 若期间又切回该页则保持显示
+                old.setVisible(false);
+                old.setManaged(false);
+            }
+            old.setOpacity(1);
+            old.setTranslateY(0);
+        });
+        old.getProperties().put(EXIT_ANIM, pt);
+        pt.play();
+    }
+
+    /** 复位入场动画的元素属性（opacity/translate/cache），防止残值影响布局与渲染 */
+    private void resetAnimKids() {
+        for (Node c : animKids) {
+            c.setOpacity(1);
+            c.setTranslateY(0);
+            c.setCache(false);
+            c.setCacheHint(CacheHint.DEFAULT);
+        }
+        animKids.clear();
+    }
+
+    /** 面包屑文字切换：淡出 → 换字 → 淡入（PCL2 标题栏同款节奏） */
+    private void setCrumb(String name) {
+        String text = I18n.t(name);   // 面包屑显示文本按当前语言翻译（运行时切页也走这里）
+        if (crumb == null || text.equals(crumb.getText())) return;
+        if (crumbAnim != null) crumbAnim.stop();
+        FadeTransition out = new FadeTransition(Duration.millis(90), crumb);
+        out.setToValue(0);
+        out.setInterpolator(EASE_OUT_WEAK);
+        out.setOnFinished(e -> {
+            crumb.setText(text);
+            FadeTransition in = new FadeTransition(Duration.millis(150), crumb);
+            in.setToValue(1);
+            in.setDelay(Duration.millis(20));
+            in.setInterpolator(EASE_OUT_MIDDLE);
+            crumbAnim = in;
+            in.play();
+        });
+        crumbAnim = out;
+        out.play();
+    }
+
+    /* ---- 全局按压缩放（PCL2 MyButton 同参数：按下 0.955/80ms ExtraStrong，松开 1/300ms Middle） ---- */
+
+    private void installPressAnim(Node root) {
+        root.addEventFilter(MouseEvent.MOUSE_PRESSED, e -> {
+            if (!e.isPrimaryButtonDown()) return;
+            releasePressedBtn();
+            ButtonBase b = buttonOf(e.getTarget());
+            if (b != null && !b.isDisabled() && isPressAnimated(b)) {
+                pressedBtn = b;
+                animatePress(b, true);
+            }
+        });
+        root.addEventFilter(MouseEvent.MOUSE_RELEASED, e -> releasePressedBtn());
+        // 指针移出被按住的按钮本身时提前复原（子节点移出不算）
+        root.addEventFilter(MouseEvent.MOUSE_EXITED, e -> {
+            if (pressedBtn != null && e.getTarget() == pressedBtn) releasePressedBtn();
+        });
+    }
+
+    private static ButtonBase buttonOf(Object target) {
+        Node n = target instanceof Node nd ? nd : null;
+        while (n != null) {
+            if (n instanceof ButtonBase b) return b;
+            n = n.getParent();
+        }
+        return null;
+    }
+
+    private static boolean isPressAnimated(ButtonBase b) {
+        if (b instanceof CheckBox || b instanceof RadioButton) return false;
+        for (String cls : b.getStyleClass()) {
+            if (PRESS_CLASSES.contains(cls)) return true;
+        }
+        return false;
+    }
+
+    private void releasePressedBtn() {
+        Node b = pressedBtn;
+        if (b == null) return;
+        pressedBtn = null;
+        animatePress(b, false);
+    }
+
+    private void animatePress(Node b, boolean down) {
+        Object prev = b.getProperties().get(PRESS_ANIM);
+        if (prev instanceof Animation a) a.stop();
+        ScaleTransition st = new ScaleTransition(Duration.millis(down ? 100 : 300), b);
+        st.setToX(down ? 0.955 : 1);
+        st.setToY(down ? 0.955 : 1);
+        st.setInterpolator(down ? EASE_OUT_STRONG : EASE_OUT_MIDDLE);
+        if (!down) st.setDelay(Duration.millis(10));
+        st.setOnFinished(e -> {
+            if (b.getProperties().get(PRESS_ANIM) == st) b.getProperties().remove(PRESS_ANIM);
+        });
+        b.getProperties().put(PRESS_ANIM, st);
+        st.play();
     }
 
     /** 复位节点动画属性，避免 opacity/translate 残值影响布局 */
@@ -2463,6 +3949,11 @@ public final class App extends Application {
     private void showBall() {
         ballAutoHide.stop();
         if (downloadBall.isVisible() && downloadBall.getOpacity() >= 1) return;
+        if (musicBall != null) {   // 下载球弹出时音乐球让位上移
+            javafx.animation.TranslateTransition mt = new javafx.animation.TranslateTransition(Duration.millis(220), musicBall);
+            mt.setToY(-70);
+            mt.play();
+        }
         downloadBall.setVisible(true);
         downloadBall.setOpacity(0);
         downloadBall.setScaleX(0.4);
@@ -2480,7 +3971,14 @@ public final class App extends Application {
         if (!downloadBall.isVisible()) return;
         FadeTransition ft = new FadeTransition(Duration.millis(260), downloadBall);
         ft.setToValue(0);
-        ft.setOnFinished(e -> downloadBall.setVisible(false));
+        ft.setOnFinished(e -> {
+            downloadBall.setVisible(false);
+            if (musicBall != null) {   // 下载球消失后音乐球归位右下角
+                javafx.animation.TranslateTransition mt = new javafx.animation.TranslateTransition(Duration.millis(220), musicBall);
+                mt.setToY(0);
+                mt.play();
+            }
+        });
         ft.play();
     }
 
@@ -2584,22 +4082,42 @@ public final class App extends Application {
 
     /* ==================== 首页 ==================== */
     private VBox buildHome() {
-        Label title = new Label("YHCL 启动器");
+        Label title = new Label(I18n.t("YHCL 启动器"));
         title.getStyleClass().add("h1");
-        Label subtitle = new Label("简洁的 Minecraft: Java Edition 启动器");
+        Label subtitle = new Label(I18n.t("简洁的 Minecraft: Java Edition 启动器"));
         subtitle.getStyleClass().add("muted");
         VBox head = new VBox(6, title, subtitle);
 
         /* ---- 账户卡片 ---- */
-        Label accTitle = new Label("账户");
+        Label accTitle = new Label(I18n.t("账户"));
         accTitle.getStyleClass().add("h2");
-        accountLabel = new Label("未登录（离线模式）");
+        accountLabel = new Label(I18n.t("未登录（离线模式）"));
         accountLabel.getStyleClass().add("muted");
 
-        msLoginBtn = new Button("Microsoft 正版登录");
+        // 头像：正版登录后取该角色皮肤，未登录显示当前离线皮肤；取不到时用首字母占位
+        homeAvatar = new ImageView();
+        homeAvatar.setFitWidth(56);
+        homeAvatar.setFitHeight(56);
+        homeAvatar.setSmooth(false);            // 8×8 原始像素按 7 倍整数放大，和游戏内一样锐利
+        Rectangle avatarClip = new Rectangle(56, 56);
+        avatarClip.setArcWidth(18);
+        avatarClip.setArcHeight(18);
+        homeAvatar.setClip(avatarClip);
+        homeAvatarLetter = new Label("?");
+        homeAvatarLetter.setStyle("-fx-font-size: 22px; -fx-font-weight: 800; -fx-text-fill: white;");
+        StackPane avatarBox = new StackPane(homeAvatarLetter, homeAvatar);
+        avatarBox.setMinSize(56, 56);
+        avatarBox.setPrefSize(56, 56);
+        avatarBox.setMaxSize(56, 56);
+        avatarBox.setStyle("-fx-background-radius: 18;"
+                + " -fx-background-color: linear-gradient(from 0% 0% to 100% 100%, #2dd4bf, #0d9488);");
+        HBox accHead = new HBox(12, avatarBox, new VBox(4, accTitle, accountLabel));
+        accHead.setAlignment(Pos.CENTER_LEFT);
+
+        msLoginBtn = new Button(I18n.t("Microsoft 正版登录"));
         msLoginBtn.getStyleClass().add("accent-btn");
         msLoginBtn.setOnAction(e -> onMicrosoftLogin());
-        msLogoutBtn = new Button("注销");
+        msLogoutBtn = new Button(I18n.t("注销"));
         msLogoutBtn.getStyleClass().add("ghost-btn");
         msLogoutBtn.setVisible(false);
         msLogoutBtn.setManaged(false);
@@ -2607,18 +4125,18 @@ public final class App extends Application {
         HBox accBtns = new HBox(10, msLoginBtn, msLogoutBtn);
         accBtns.setAlignment(Pos.CENTER_LEFT);
 
-        Label offlineTip = new Label("离线玩家名（未登录时使用）");
-        offlineTip.getStyleClass().addAll("muted", "small");
+        offlineTipLb = new Label(I18n.t("离线玩家名"));
+        offlineTipLb.getStyleClass().addAll("muted", "small");
         userField = new TextField("Steve");
         userField.getStyleClass().add("dark-box");
         userField.setPromptText("例如 Steve");
         userField.textProperty().addListener((o, a, b) -> saveConfig());
 
-        VBox accountCard = new VBox(10, accTitle, accountLabel, accBtns, offlineTip, userField);
+        VBox accountCard = new VBox(8, accHead, accBtns, offlineTipLb, userField);
         accountCard.getStyleClass().add("card");
 
         /* ---- 版本卡片 ---- */
-        Label verTitle = new Label("游戏版本");
+        Label verTitle = new Label(I18n.t("游戏版本"));
         verTitle.getStyleClass().add("h2");
         installedVerBox = new ComboBox<>();
         installedVerBox.getStyleClass().add("dark-combo");
@@ -2641,11 +4159,11 @@ public final class App extends Application {
         installedVerBox.getSelectionModel().selectedItemProperty()
                 .addListener((ob, o, n) -> updateSelLabel());
         // 版本选择 / 版本设置：两个静态按钮，内容点进二级菜单后才出现
-        verSelBtn = new Button("版本选择");
+        verSelBtn = new Button(I18n.t("版本选择"));
         verSelBtn.getStyleClass().addAll("ghost-btn", "ring");
         verSelBtn.setPrefWidth(120);
         verSelBtn.setOnAction(e -> { showPage(verSelPage, "版本选择"); refreshVerSelPage(); });
-        Button verSetBtn = new Button("版本设置");
+        Button verSetBtn = new Button(I18n.t("版本设置"));
         verSetBtn.getStyleClass().addAll("ghost-btn", "ring");
         verSetBtn.setPrefWidth(120);
         verSetBtn.setOnAction(e -> { showPage(verSetPage, "版本设置"); refreshVerSettings(); });
@@ -2653,14 +4171,14 @@ public final class App extends Application {
         verRow.setAlignment(Pos.CENTER_LEFT);
         selLabel = new Label("");
         selLabel.getStyleClass().addAll("muted", "small");
-        VBox versionCard = new VBox(10, verTitle, verRow, selLabel);
+        VBox versionCard = new VBox(8, verTitle, verRow, selLabel);
         versionCard.getStyleClass().add("card");
 
         /* ---- 启动区 ---- */
-        launchBtn = new Button("启 动 游 戏");
+        launchBtn = new Button(I18n.t("启 动 游 戏"));
         launchBtn.getStyleClass().add("accent-btn");
         launchBtn.setMaxWidth(Double.MAX_VALUE);
-        launchBtn.setPrefHeight(54);
+        launchBtn.setPrefHeight(48);
         launchBtn.setStyle("-fx-font-size: 17px;");
         launchBtn.setOnAction(e -> onLaunch());
         launchProg = new ProgressBar(0);
@@ -2668,13 +4186,15 @@ public final class App extends Application {
         statusLabel = new Label("就绪");
         statusLabel.getStyleClass().addAll("muted", "small");
 
-        VBox panel = new VBox(18, head, accountCard, versionCard, launchBtn, launchProg, statusLabel);
+        VBox panel = new VBox(12, head, accountCard, versionCard, launchBtn, launchProg, statusLabel);
         panel.getStyleClass().add("panel");
 
         ScrollPane scroll = new ScrollPane(panel);
         scroll.setFitToWidth(true);
         scroll.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
         scroll.setVbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);   // 首页彻底不显示滚动条（滚轮仍可滚动）
+        // 主页固定一屏展示：拦截滚轮，内容不随滚轮滑动
+        scroll.addEventFilter(javafx.scene.input.ScrollEvent.SCROLL, javafx.event.Event::consume);
 
         trackGlassScroll(scroll);
 
@@ -2744,6 +4264,148 @@ public final class App extends Application {
             }
         }
         return dirs;
+    }
+
+    /** 存档世界条目：dir=世界目录，name=目录名（即世界名），size=目录总大小（字节），mtime=最后修改时间 */
+    private record WorldInfo(Path dir, String name, long size, long mtime) {}
+
+    /** 存档目录集合：当前隔离版本 + 全局 + 各版本目录（与 shotsDirs 同口径，saves 目录） */
+    private List<Path> savesDirs() {
+        List<Path> dirs = new ArrayList<>();
+        String id = currentVersionId();
+        if (id != null && isolationFor(id)) {
+            Path d = mc.gameDir.resolve("versions").resolve(id).resolve("saves");
+            if (Files.isDirectory(d)) dirs.add(d);
+        }
+        Path global = mc.gameDir.resolve("saves");
+        if (Files.isDirectory(global) && !dirs.contains(global)) dirs.add(global);
+        File[] vs = mc.gameDir.resolve("versions").toFile().listFiles();
+        if (vs != null) {
+            for (File v : vs) {
+                if (!v.isDirectory()) continue;
+                Path d = v.toPath().resolve("saves");
+                if (Files.isDirectory(d) && !dirs.contains(d)) dirs.add(d);
+            }
+        }
+        return dirs;
+    }
+
+    /** 扫描全部 saves 目录：含 level.dat 的子目录视为世界，后台算大小后回主线程渲染 */
+    private void refreshSaves() {
+        if (savesBox == null) return;
+        savesStatus.setText("正在扫描存档…");
+        pool.execute(() -> {
+            List<WorldInfo> worlds = new ArrayList<>();
+            for (Path root : savesDirs()) {
+                File[] fs = root.toFile().listFiles();
+                if (fs == null) continue;
+                for (File w : fs) {
+                    if (!w.isDirectory() || !new File(w, "level.dat").isFile()) continue;
+                    worlds.add(new WorldInfo(w.toPath(), w.getName(), dirSize(w.toPath()), w.lastModified()));
+                }
+            }
+            worlds.sort((a, b) -> Long.compare(b.mtime(), a.mtime()));   // 最近玩过的在前
+            Platform.runLater(() -> renderSaves(worlds));
+        });
+    }
+
+    /** 递归计算目录总大小（字节） */
+    private long dirSize(Path dir) {
+        long[] sum = {0};
+        try (var walk = Files.walk(dir)) {
+            walk.filter(Files::isRegularFile).forEach(p -> {
+                try { sum[0] += Files.size(p); } catch (Exception ignored) { }
+            });
+        } catch (Exception ignored) { }
+        return sum[0];
+    }
+
+    /** 渲染存档行：世界名 + 大小 + 最后游玩时间 + 打开/备份/删除 */
+    private void renderSaves(List<WorldInfo> worlds) {
+        savesBox.getChildren().clear();
+        if (worlds.isEmpty()) {
+            Label ph = new Label("没有扫描到世界存档：进入游戏创建世界后，这里会自动显示（含各版本隔离目录）");
+            ph.getStyleClass().addAll("muted", "small");
+            ph.setWrapText(true);
+            savesBox.getChildren().add(ph);
+            savesStatus.setText("未找到存档");
+            return;
+        }
+        java.text.SimpleDateFormat fmt = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm");
+        for (WorldInfo w : worlds) {
+            Label nm = new Label(w.name());
+            nm.getStyleClass().add("bold");
+            Label meta = new Label(fmt.format(new java.util.Date(w.mtime())) + "  ·  " + fmtSize(w.size()));
+            meta.getStyleClass().addAll("muted", "small");
+            Button open = new Button("打开");
+            open.getStyleClass().add("ghost-btn");
+            open.setOnAction(e -> pool.submit(() -> {
+                try {
+                    Desktop.getDesktop().open(w.dir().toFile());
+                } catch (Exception ex) {
+                    Platform.runLater(() -> showToast("打开失败：" + ex.getMessage(), true));
+                }
+            }));
+            Button bak = new Button("备份");
+            bak.getStyleClass().add("ghost-btn");
+            bak.setOnAction(e -> backupWorld(w));
+            Button del = new Button("删除");
+            del.getStyleClass().add("ghost-btn");
+            del.setOnAction(e -> deleteWorld(w));
+            HBox row = new HBox(10, nm, meta, open, bak, del);
+            row.setAlignment(Pos.CENTER_LEFT);
+            HBox.setHgrow(meta, Priority.ALWAYS);
+            savesBox.getChildren().add(row);
+        }
+        savesStatus.setText("共 " + worlds.size() + " 个世界  ·  备份保存到各世界同级的 yhcl-backups 文件夹");
+    }
+
+    /** 把世界目录打包成 zip 到同级 yhcl-backups/（文件名带时间戳，后台执行） */
+    private void backupWorld(WorldInfo w) {
+        savesStatus.setText("正在备份「" + w.name() + "」…");
+        pool.submit(() -> {
+            try {
+                Path backupDir = w.dir().getParent().resolve("yhcl-backups");
+                Files.createDirectories(backupDir);
+                String zipName = w.name() + "-" + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss").format(new java.util.Date()) + ".zip";
+                Path zip = backupDir.resolve(zipName);
+                try (var zos = new java.util.zip.ZipOutputStream(Files.newOutputStream(zip))) {
+                    try (var walk = Files.walk(w.dir())) {
+                        for (Path p : (Iterable<Path>) walk.filter(Files::isRegularFile)::iterator) {
+                            String entry = w.dir().relativize(p).toString().replace('\\', '/');
+                            zos.putNextEntry(new java.util.zip.ZipEntry(entry));
+                            Files.copy(p, zos);
+                            zos.closeEntry();
+                        }
+                    }
+                }
+                Platform.runLater(() -> {
+                    showToast("已备份：" + zipName, false);
+                    refreshSaves();
+                });
+            } catch (Exception ex) {
+                Platform.runLater(() -> showToast("备份失败：" + ex.getMessage(), true));
+            }
+        });
+    }
+
+    /** 删除世界：确认弹窗 → 递归删除目录 → 刷新列表（只删该世界目录，不动备份） */
+    private void deleteWorld(WorldInfo w) {
+        if (!confirmWarning("即将永久删除世界「" + w.name() + "」：\n" + w.dir()
+                + "\n\n此操作不可恢复（如有备份 zip 不受影响），是否确定？")) return;
+        pool.submit(() -> {
+            try (var walk = Files.walk(w.dir())) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { Files.delete(p); } catch (Exception ignored) { }
+                });
+                Platform.runLater(() -> {
+                    showToast("已删除世界：" + w.name(), false);
+                    refreshSaves();
+                });
+            } catch (Exception ex) {
+                Platform.runLater(() -> showToast("删除失败：" + ex.getMessage(), true));
+            }
+        });
     }
 
     /** 点开截图自动识别截图文件夹并加载全部截图（新→旧排列） */
@@ -3140,22 +4802,123 @@ public final class App extends Application {
             toast = new Label();
             toast.getStyleClass().add("toast");
             toast.setMouseTransparent(true);
+            toast.setWrapText(true);        // 超长报错自动换行（分两行显示，不超出启动器）
+            toast.setMaxWidth(560);
             toast.setOpacity(0);
             StackPane.setAlignment(toast, Pos.TOP_CENTER);
             StackPane.setMargin(toast, new Insets(26, 0, 0, 0));
             rootPane.getChildren().add(toast);
-            toastHide = new PauseTransition(Duration.seconds(3));
-            toastHide.setOnFinished(e -> {
-                FadeTransition ft = new FadeTransition(Duration.millis(300), toast);
-                ft.setToValue(0);
-                ft.play();
-            });
+            toastHide = new PauseTransition(Duration.millis(2500));
+            toastHide.setOnFinished(e -> hideToast());
         }
+        if (toastAnim != null) toastAnim.stop();
+        toastHide.stop();
         toast.setText(msg);
         toast.getStyleClass().remove("toast-error");
         if (error) toast.getStyleClass().add("toast-error");
-        toast.setOpacity(1);
+        // PCL2 提示条：快速淡入 + 带回弹的下滑落位
+        toast.setTranslateY(-18);
+        FadeTransition ft = new FadeTransition(Duration.millis(110), toast);
+        ft.setToValue(1);
+        ft.setInterpolator(EASE_OUT_WEAK);
+        TranslateTransition tt = new TranslateTransition(Duration.millis(350), toast);
+        tt.setFromY(-18);
+        tt.setToY(0);
+        tt.setInterpolator(EASE_OUT_BACK);
+        ParallelTransition in = new ParallelTransition(ft, tt);
+        toastAnim = in;
+        in.play();
+        // 停留时长随文本长度变化（PCL2 Hint 同公式：800 + 字数 × 180ms）
+        int len = Math.max(5, Math.min(23, msg.length()));
+        toastHide.setDuration(Duration.millis(800 + len * 180));
         toastHide.playFromStart();
+    }
+
+    /** 提示条退出：淡出 + 上滑（PCL2 Hint 消失动画） */
+    private void hideToast() {
+        if (toast == null) return;
+        if (toastAnim != null) toastAnim.stop();
+        FadeTransition ft = new FadeTransition(Duration.millis(150), toast);
+        ft.setToValue(0);
+        ft.setInterpolator(EASE_OUT_WEAK);
+        TranslateTransition tt = new TranslateTransition(Duration.millis(200), toast);
+        tt.setFromY(0);
+        tt.setToY(-30);
+        tt.setInterpolator(EASE_OUT_MIDDLE);
+        ParallelTransition out = new ParallelTransition(ft, tt);
+        toastAnim = out;
+        out.play();
+    }
+
+    /** 检查 Mod 更新：mods 目录全部 jar → Modrinth SHA1 哈希定位 → 结果汇总到 modStatus */
+    private void onCheckModUpdates() {
+        Path dir;
+        try {
+            dir = effectiveModsDir();
+            Files.createDirectories(dir);
+        } catch (Exception ex) {
+            showToast("读取 mods 目录失败：" + ex.getMessage(), true);
+            return;
+        }
+        List<Path> jars;
+        try (var stream = Files.list(dir)) {
+            jars = stream.filter(p -> p.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".jar")).toList();
+        } catch (Exception ex) {
+            showToast("读取 mods 目录失败：" + ex.getMessage(), true);
+            return;
+        }
+        if (jars.isEmpty()) { showToast("mods 文件夹里没有 Mod", true); return; }
+        modStatus.setWrapText(true);
+        modStatus.setText("正在检查 " + jars.size() + " 个 Mod 的更新…（Modrinth 哈希比对，视网络约几秒）");
+        String id = currentVersionId();
+        String mcVer = "";
+        try { if (id != null) mcVer = mc.getMcVersion(id); } catch (Exception ignored) { }
+        final String ver = mcVer == null ? "" : mcVer;
+        pool.submit(() -> {
+            try {
+                List<MinecraftService.ModUpdate> ups = mc.checkModUpdates(jars, ver);
+                Platform.runLater(() -> {
+                    if (ups.isEmpty()) {
+                        modStatus.setText("已检查 " + jars.size() + " 个 Mod：没有可更新项（全部最新，或不在 Modrinth）");
+                        return;
+                    }
+                    StringBuilder sb = new StringBuilder("发现 " + ups.size() + " 个可更新（请自行确认与当前版本兼容）：");
+                    for (int i = 0; i < ups.size() && i < 8; i++) {
+                        MinecraftService.ModUpdate u = ups.get(i);
+                        sb.append("\n").append(u.fileName()).append("  →  ").append(u.newVersion());
+                    }
+                    if (ups.size() > 8) sb.append("\n…等共 ").append(ups.size()).append(" 个");
+                    modStatus.setText(sb.toString());
+                });
+            } catch (Exception ex) {
+                Platform.runLater(() -> modStatus.setText("检查更新失败：" + ex.getMessage()));
+            }
+        });
+    }
+
+    /** 修复当前版本：复用 prepare() 的校验+补下链路（client jar / 依赖库 / 资源全量 SHA1 校验，缺损重下） */
+    private void onRepairVersion() {
+        String id = currentVersionId();
+        if (id == null) { showToast("请先在版本选择里选中一个版本", true); return; }
+        vsRepairBtn.setDisable(true);
+        vsRepairStatus.setText("正在校验 " + id + " 的文件完整性…");
+        pool.submit(() -> {
+            try {
+                mc.prepare(id, this::log, p -> { }, s -> Platform.runLater(() -> vsRepairStatus.setText(s)));
+                Platform.runLater(() -> {
+                    vsRepairStatus.setText("修复完成：" + id + " 的缺失/损坏文件已补全");
+                    showToast("修复完成", false);
+                    log("修复完成：" + id);
+                });
+            } catch (Exception ex) {
+                Platform.runLater(() -> {
+                    vsRepairStatus.setText("修复失败：" + ex.getMessage());
+                    log("修复失败：" + id + "：" + ex.getMessage());
+                });
+            } finally {
+                Platform.runLater(() -> vsRepairBtn.setDisable(false));
+            }
+        });
     }
 
     private void onToggleMod() {
@@ -3174,6 +4937,8 @@ public final class App extends Application {
     private void onDeleteMod() {
         MinecraftService.ModEntry m = modList.getSelectionModel().getSelectedItem();
         if (m == null) { modStatus.setText("请先在列表中选中一个 mod"); return; }
+        if (!confirmWarning("即将删除 Mod 文件：\n" + m.fileName()
+                + "\n\n此操作不可撤销，是否确定？")) return;
         try {
             mc.deleteMod(m.fileName(), effectiveModsDir());
             log("已删除 mod：" + m.fileName());
@@ -3301,7 +5066,7 @@ public final class App extends Application {
             if (favPage == null) favPage = buildFavPage();
             downloadHubContentHolder.getChildren().setAll(favPage);
             animateIn(favPage);
-            crumb.setText("下载 / 收藏");
+            setCrumb("下载 / 收藏");
             refreshFavPage();
             return;
         }
@@ -3309,7 +5074,7 @@ public final class App extends Application {
         if ("mods".equals(which)) {
             downloadHubContentHolder.getChildren().setAll(modDlPage);
             animateIn(modDlPage);
-            crumb.setText("下载 / Mod 下载");
+            setCrumb("下载 / Mod 下载");
             ensureMcVersionChoices();   // 版本清单未获取完则继续获取（不打断），完成前下拉显示「正在加载」
             // 点击「Mod 下载」自动获取 Mod 信息并按热度（下载量）排序
             Platform.runLater(() -> {
@@ -3322,7 +5087,7 @@ public final class App extends Application {
         } else {
             downloadHubContentHolder.getChildren().setAll(versionsPage);
             animateIn(versionsPage);
-            crumb.setText("下载 / 版本下载");
+            setCrumb("下载 / 版本下载");
             Platform.runLater(() -> {
                 if (manifestCache.isEmpty()) onLoadManifest();   // 点开版本下载自动拉取版本清单
             });
@@ -3607,7 +5372,10 @@ public final class App extends Application {
                 Desktop.getDesktop().open(effectiveModsDir().toFile());
             } catch (Exception ignored) { }
         });
-        HBox modActions = new HBox(10, addBtn, toggleBtn, delBtn, openBtn);
+        Button updBtn = new Button("检查更新");
+        updBtn.getStyleClass().add("ghost-btn");
+        updBtn.setOnAction(e -> onCheckModUpdates());
+        HBox modActions = new HBox(10, addBtn, toggleBtn, delBtn, openBtn, updBtn);
         modActions.setAlignment(Pos.CENTER_LEFT);
         modStatus = new Label("");
         modStatus.getStyleClass().addAll("muted", "small");
@@ -3629,7 +5397,21 @@ public final class App extends Application {
         vsJava.valueProperty().addListener((o, a, b) -> applyVerSetting());
         vsJava.getEditor().textProperty().addListener((o, a, b) -> applyVerSetting());
 
-        vsContent = new VBox(14, launchCard, memCard, serverCard, adv, modCard, globalBtn);
+        /* ---- 维护：修复游戏文件（PCL2 同款，复用 prepare 校验+补下链路） ---- */
+        vsRepairBtn = new Button("修复游戏文件");
+        vsRepairBtn.getStyleClass().add("accent-btn");
+        vsRepairBtn.setOnAction(e -> onRepairVersion());
+        Label repairTip = new Label("全量校验当前版本的游戏本体、依赖库与资源（SHA1），缺失或损坏的文件自动重新下载；不动存档、Mod 与设置");
+        repairTip.getStyleClass().addAll("muted", "small");
+        repairTip.setWrapText(true);
+        vsRepairStatus = new Label("");
+        vsRepairStatus.getStyleClass().addAll("muted", "small");
+        vsRepairStatus.setWrapText(true);
+        VBox repairCard = new VBox(10, new Label("维护"), repairTip, vsRepairBtn, vsRepairStatus);
+        repairCard.getStyleClass().add("card");
+        ((Label) repairCard.getChildren().getFirst()).getStyleClass().add("bold");
+
+        vsContent = new VBox(14, launchCard, memCard, serverCard, adv, modCard, repairCard, globalBtn);
         VBox page = new VBox(14, head, subtitle, vsNoVer, vsContent);
         page.getStyleClass().addAll("panel", "ring");
         page.setPadding(new Insets(6));
@@ -3965,7 +5747,7 @@ public final class App extends Application {
         PackDl st = packFor(which);
         downloadHubContentHolder.getChildren().setAll(st.page);
         animateIn(st.page);
-        crumb.setText("下载 / " + st.label + "下载");
+        setCrumb("下载 / " + st.label + "下载");
         ensureMcVersionChoices();
         applyMcVerChoices(mcVerIds);
         Platform.runLater(() -> loadPackPage(st));   // 点开子模块就自动检索（与 Mod 下载页一致）
@@ -5646,6 +7428,7 @@ public final class App extends Application {
                     : "Alex".equals(b) ? "alex" : "正版皮肤".equals(b) ? "official" : "custom";
             saveConfig();
             refreshSkinPreview();
+            refreshHomeAvatar();
         });
         Label skinNote = new Label("仅对离线模式生效。随机＝每次启动在 Steve/Alex/自定义皮肤中随机；"
                 + "正版皮肤＝使用同名正版玩家的皮肤；自定义＝使用下方导入的皮肤");
@@ -5687,10 +7470,13 @@ public final class App extends Application {
         Button bgResetBtn = new Button("恢复默认");
         bgResetBtn.getStyleClass().add("ghost-btn");
         bgResetBtn.setOnAction(e -> onResetBg());
+        Button bgFitBtn = new Button("按背景图比例适配窗口");
+        bgFitBtn.getStyleClass().add("ghost-btn");
+        bgFitBtn.setOnAction(e -> onFitWindowToBg());
         bgNote = new Label("");
         bgNote.getStyleClass().addAll("muted-2", "small");
         bgNote.setWrapText(true);
-        HBox bgBtnRow = new HBox(10, bgChooseBtn, bgResetBtn);
+        HBox bgBtnRow = new HBox(10, bgChooseBtn, bgResetBtn, bgFitBtn);
         VBox bgBtnBox = new VBox(8, bgBtnRow, bgNote);
         HBox.setHgrow(bgBtnBox, Priority.ALWAYS);
         HBox bgRow = new HBox(12, bgThumb, bgBtnBox);
@@ -5733,6 +7519,118 @@ public final class App extends Application {
         VBox bgCard = new VBox(10, bgTip, bgRow, dimRow);
         bgCard.getStyleClass().add("card");
         refreshBgPreview();
+
+        /* 背景音乐 */
+        Label musicTip = new Label("背景音乐");
+        musicTip.getStyleClass().add("muted");
+        musicFileLb = new Label(musicFile.isBlank() ? "未选择音乐" : Path.of(musicFile).getFileName().toString());
+        musicFileLb.getStyleClass().addAll("muted-2", "small");
+        Button musicPickBtn = new Button("选择音乐…");
+        musicPickBtn.getStyleClass().add("ghost-btn");
+        musicPickBtn.setOnAction(e -> onChooseMusic());
+        Button musicRefreshBtn = new Button("刷新");
+        musicRefreshBtn.getStyleClass().add("ghost-btn");
+        musicRefreshBtn.setOnAction(e -> {
+            int old = Math.max(0, musicIndex);
+            refreshPlaylist();
+            if (musicPlaylist.isEmpty()) {
+                stopBgMusic();
+            } else if (bgPlayer == null) {
+                playIndex(Math.min(old, musicPlaylist.size() - 1));
+            }
+            refreshMusicRow();
+            log("播放列表已刷新：" + musicPlaylist.size() + " 首");
+        });
+        Button musicRemoveBtn = new Button("清空背景音乐");
+        musicRemoveBtn.getStyleClass().add("danger-btn");
+        musicRemoveBtn.setOnAction(e -> onRemoveMusic());
+        Button musicOpenDirBtn = new Button("打开文件夹");
+        musicOpenDirBtn.getStyleClass().add("ghost-btn");
+        musicOpenDirBtn.setOnAction(e -> {
+            try {
+                String d = !musicDir.isBlank() ? musicDir
+                        : (!musicFile.isBlank() && Path.of(musicFile).getParent() != null
+                                ? Path.of(musicFile).getParent().toString() : null);
+                if (d == null) { alert("还没有选择音乐", "请先选择音乐文件或文件夹"); return; }
+                java.awt.Desktop.getDesktop().open(new java.io.File(d));
+            } catch (Exception ex) { log("打开文件夹失败：" + ex.getMessage()); }
+        });
+        Button musicPrevBtn = new Button("⏮");
+        musicPrevBtn.getStyleClass().add("ghost-btn");
+        musicPrevBtn.setOnAction(e -> prevMusic());
+        Button musicNextBtn = new Button("⏭");
+        musicNextBtn.getStyleClass().add("ghost-btn");
+        musicNextBtn.setOnAction(e -> nextMusic());
+        Label musicVolLb = new Label("音量");
+        musicVolLb.getStyleClass().addAll("muted", "small");
+        musicVolSlider = new Slider(0, 100, Math.round(musicVolume * 100));
+        musicVolSlider.getStyleClass().add("dark-box");
+        musicVolSlider.setPrefWidth(150);
+        // 与背景蒙版滑条同款裁剪：默认皮肤轨道比控件宽，裁到自身边界对齐可拖范围
+        Rectangle musicClip = new Rectangle();
+        musicClip.widthProperty().bind(musicVolSlider.widthProperty());
+        musicClip.heightProperty().bind(musicVolSlider.heightProperty());
+        musicVolSlider.setClip(musicClip);
+        musicVolSlider.valueProperty().addListener((o, a, b) -> {
+            musicVolume = b.doubleValue() / 100.0;
+            if (bgPlayer != null) bgPlayer.setVolume(musicVolume);
+            if (!musicVolSlider.isValueChanging()) saveConfig();
+        });
+        musicShuffleCb = new CheckBox("随机");
+        musicShuffleCb.getStyleClass().add("dark-check");
+        musicShuffleCb.setSelected(musicShuffle);
+        musicShuffleCb.setOnAction(e -> { musicShuffle = musicShuffleCb.isSelected(); saveConfig(); });
+        musicLoopCb = new CheckBox("循环播放");
+        musicLoopCb.getStyleClass().add("dark-check");
+        musicLoopCb.setSelected(musicLoop);
+        musicLoopCb.setOnAction(e -> {
+            musicLoop = musicLoopCb.isSelected();
+            // 单曲才原地循环；多曲循环靠 onEndOfMedia 切歌回绕
+            if (bgPlayer != null) bgPlayer.setCycleCount(
+                    musicLoop && musicPlaylist.size() == 1 ? javafx.scene.media.MediaPlayer.INDEFINITE : 1);
+            saveConfig();
+        });
+        musicAutoCb = new CheckBox("启动时自动播放");
+        musicAutoCb.getStyleClass().add("dark-check");
+        musicAutoCb.setSelected(musicAutoPlay);
+        musicAutoCb.setOnAction(e -> { musicAutoPlay = musicAutoCb.isSelected(); saveConfig(); });
+        // 游戏联动（二选一）：勾选一项会自动取消另一项，都不勾则游戏启动/退出不联动音乐
+        musicPlayGameCb = new CheckBox("游戏启动后自动开始播放，游戏退出后自动暂停播放");
+        musicPlayGameCb.getStyleClass().add("dark-check");
+        musicPlayGameCb.setSelected(musicPlayOnLaunch);
+        musicPlayGameCb.setOnAction(e -> {
+            musicPlayOnLaunch = musicPlayGameCb.isSelected();
+            if (musicPlayOnLaunch) {
+                musicPauseOnLaunch = false;
+                musicPauseGameCb.setSelected(false);
+            }
+            saveConfig();
+        });
+        musicPauseGameCb = new CheckBox("游戏启动后自动暂停播放，游戏退出后自动开始播放");
+        musicPauseGameCb.getStyleClass().add("dark-check");
+        musicPauseGameCb.setSelected(musicPauseOnLaunch);
+        musicPauseGameCb.setOnAction(e -> {
+            musicPauseOnLaunch = musicPauseGameCb.isSelected();
+            if (musicPauseOnLaunch) {
+                musicPlayOnLaunch = false;
+                musicPlayGameCb.setSelected(false);
+            }
+            saveConfig();
+        });
+        musicStatusLb = new Label("");
+        musicStatusLb.getStyleClass().addAll("muted-2", "small");
+        HBox musicRow1 = new HBox(10, musicFileLb, musicPickBtn, musicRefreshBtn, musicOpenDirBtn, musicRemoveBtn);
+        HBox.setHgrow(musicFileLb, Priority.ALWAYS);
+        musicRow1.setAlignment(Pos.CENTER_LEFT);
+        HBox musicRow2 = new HBox(10, musicPrevBtn, musicNextBtn, musicVolLb, musicVolSlider,
+                musicShuffleCb, musicLoopCb);
+        musicRow2.setAlignment(Pos.CENTER_LEFT);
+        VBox musicRow3 = new VBox(8, musicAutoCb, musicPlayGameCb, musicPauseGameCb);
+        musicRow3.setAlignment(Pos.CENTER_LEFT);
+        VBox musicCard = new VBox(10, musicTip, musicRow1, musicRow2, musicRow3, musicStatusLb);
+        // 与其他设置区块一致：普通玻璃卡片，不加深色底，文字沿用主题色
+        musicCard.getStyleClass().add("card");
+        refreshMusicRow();
 
         /* 高级选项 */
         Label advTip = new Label("高级选项");
@@ -5810,7 +7708,7 @@ public final class App extends Application {
         /* 关于与更新（自更新：Gitee 优先、GitHub 回退） */
         Label aboutTip = new Label("关于与更新");
         aboutTip.getStyleClass().add("muted");
-        Label curVerLb = new Label("当前版本：v" + Launcher.VERSION);
+        Label curVerLb = new Label(I18n.t("当前版本：") + "v" + Launcher.VERSION);
         curVerLb.getStyleClass().addAll("muted", "small");
         Button checkUpdBtn = new Button("检查更新");
         checkUpdBtn.getStyleClass().add("accent-btn");
@@ -5841,10 +7739,55 @@ public final class App extends Application {
                 });
             });
         });
-        VBox aboutCard = new VBox(10, aboutTip, curVerLb, checkUpdBtn);
+        Button changelogBtn = new Button("更新日志");
+        changelogBtn.getStyleClass().add("ghost-btn");
+        changelogBtn.setOnAction(e -> showChangelogDialog());
+        HBox aboutBtns = new HBox(10, checkUpdBtn, changelogBtn);
+        aboutBtns.setAlignment(Pos.CENTER_LEFT);
+        /* ---- 界面语言（切换后重启生效） ---- */
+        Label langTip = new Label(I18n.t("界面语言"));
+        langTip.getStyleClass().add("muted");
+        javafx.scene.control.ComboBox<String> langBox = new javafx.scene.control.ComboBox<>(
+                javafx.collections.FXCollections.observableArrayList("中文", "English", "日本語"));
+        langBox.getStyleClass().add("dark-combo");
+        langBox.setPrefWidth(160);
+        langBox.setValue(switch (uiLang) {
+            case "en" -> "English";
+            case "ja" -> "日本語";
+            default -> "中文";
+        });
+        langBox.setOnAction(e -> {
+            String sel = langBox.getValue();
+            String code = "English".equals(sel) ? "en" : "日本語".equals(sel) ? "ja" : "zh";
+            if (code.equals(uiLang)) return;
+            switchLanguage(code);   // 即时重建 UI，无需重启启动器
+        });
+        HBox langRow = new HBox(10, langTip, langBox);
+        langRow.setAlignment(Pos.CENTER_LEFT);
+        langRow.setVisible(false);   // 语言切换入口暂时隐藏（词条补全中）；恢复：下方 aboutCard 里加回 langRow
+        langRow.setManaged(false);
+
+        VBox aboutCard = new VBox(10, aboutTip, curVerLb, aboutBtns);
         aboutCard.getStyleClass().add("card");
 
-        VBox panel = new VBox(16, title, dirCard, memCard, javaCard, dlCard, winCard, skinCard, bgCard, advCard, aboutCard);
+        /* ---- 设置备份（导出 / 导入 config.json） ---- */
+        Label bakTip = new Label("设置备份");
+        bakTip.getStyleClass().add("muted");
+        Label bakDesc = new Label("把当前全部设置（版本备注、收藏、联机配置、外观等）导出为单个备份文件；导入后重启启动器生效，导入前会自动留一份 config.json.bak 保险");
+        bakDesc.getStyleClass().addAll("muted", "small");
+        bakDesc.setWrapText(true);
+        Button exportCfgBtn = new Button("导出设置…");
+        exportCfgBtn.getStyleClass().add("accent-btn");
+        exportCfgBtn.setOnAction(e -> onExportSettings(exportCfgBtn));
+        Button importCfgBtn = new Button("导入设置…");
+        importCfgBtn.getStyleClass().add("ghost-btn");
+        importCfgBtn.setOnAction(e -> onImportSettings(importCfgBtn));
+        HBox bakBtns = new HBox(10, exportCfgBtn, importCfgBtn);
+        bakBtns.setAlignment(Pos.CENTER_LEFT);
+        VBox bakCard = new VBox(10, bakTip, bakDesc, bakBtns);
+        bakCard.getStyleClass().add("card");
+
+        VBox panel = new VBox(16, title, dirCard, memCard, javaCard, dlCard, winCard, skinCard, bgCard, musicCard, advCard, aboutCard, bakCard);
         panel.getStyleClass().add("panel");
 
                 ScrollPane scroll = new ScrollPane(panel);
@@ -5935,6 +7878,14 @@ public final class App extends Application {
         Label title = new Label("截图");
         title.getStyleClass().add("h2");
 
+        /* ---- Tab：截图 | 存档 ---- */
+        shotsTabG = new ToggleGroup();
+        ToggleButton tabShots = chipBtn("截图", shotsTabG, true);
+        ToggleButton tabSaves = chipBtn("存档", shotsTabG, false);
+        HBox tabs = new HBox(8, tabShots, tabSaves);
+        tabs.setAlignment(Pos.CENTER_LEFT);
+
+        /* ---- 截图区 ---- */
         Button refresh = new Button("刷新");
         refresh.getStyleClass().add("ghost-btn");
         refresh.setOnAction(e -> refreshShots());
@@ -5956,13 +7907,49 @@ public final class App extends Application {
         HBox bar = new HBox(10, refresh, openDir);
         bar.setAlignment(Pos.CENTER_LEFT);
 
-        shotsStatus = new Label("点击左侧「截图」自动识别游戏截图文件夹");
+        shotsStatus = new Label("点击左侧「游戏管理」自动识别游戏截图文件夹");
         shotsStatus.getStyleClass().addAll("muted", "small");
 
         shotsGrid = new FlowPane(12, 12);
         shotsGrid.setPrefWrapLength(960);
+        shotsBody = new VBox(14, bar, shotsStatus, shotsGrid);
 
-        VBox listContent = new VBox(14, title, bar, shotsStatus, shotsGrid);
+        /* ---- 存档区（世界列表：打开 / 备份 / 删除） ---- */
+        Button savesRefresh = new Button("刷新");
+        savesRefresh.getStyleClass().add("ghost-btn");
+        savesRefresh.setOnAction(e -> refreshSaves());
+        Button savesOpenDir = new Button("打开 saves 目录");
+        savesOpenDir.getStyleClass().add("ghost-btn");
+        savesOpenDir.setOnAction(e -> {
+            Path t = mc.gameDir.resolve("saves");
+            pool.submit(() -> {
+                try {
+                    Files.createDirectories(t);
+                    Desktop.getDesktop().open(t.toFile());
+                } catch (Exception ex) {
+                    Platform.runLater(() -> showToast("打开目录失败：" + ex.getMessage(), true));
+                }
+            });
+        });
+        HBox savesBar = new HBox(10, savesRefresh, savesOpenDir);
+        savesBar.setAlignment(Pos.CENTER_LEFT);
+        savesStatus = new Label("扫描游戏目录与各版本隔离目录下的世界存档（含 level.dat 的目录）");
+        savesStatus.getStyleClass().addAll("muted", "small");
+        savesBox = new VBox(8);
+        savesBody = new VBox(14, savesBar, savesStatus, savesBox);
+        savesBody.setVisible(false);
+        savesBody.setManaged(false);
+
+        shotsTabG.selectedToggleProperty().addListener((o, ov, nv) -> {
+            boolean isShots = nv == tabShots;
+            shotsBody.setVisible(isShots);
+            shotsBody.setManaged(isShots);
+            savesBody.setVisible(!isShots);
+            savesBody.setManaged(!isShots);
+            if (!isShots) refreshSaves();   // 切到存档自动扫描
+        });
+
+        VBox listContent = new VBox(14, title, tabs, shotsBody, savesBody);
         ScrollPane scroll = new ScrollPane(listContent);
         wrapScroll(scroll);
 
@@ -5971,6 +7958,790 @@ public final class App extends Application {
         VBox.setVgrow(scroll, Priority.ALWAYS);
         VBox.setVgrow(panel, Priority.ALWAYS);
         return panel;
+    }
+
+    /* ==================== 皮肤创作页面 ==================== */
+
+    private VBox buildSkin() {
+        Label title = new Label("皮肤");
+        title.getStyleClass().add("h2");
+        Label sub = new Label("64×64 像素皮肤编辑器：左键绘制、右键取色，保存后立即应用到离线皮肤与首页头像");
+        sub.getStyleClass().addAll("muted", "small");
+        sub.setWrapText(true);
+
+        /* ---- 工具行 ---- */
+        ToggleGroup tools = new ToggleGroup();
+        skinToolPencil = skinToolBtn("铅笔", tools, true);
+        skinToolEraser = skinToolBtn("橡皮", tools, false);
+        skinToolPicker = skinToolBtn("吸管", tools, false);
+        skinToolFill = skinToolBtn("填充", tools, false);
+        ToggleGroup viewGroup = new ToggleGroup();
+        skinViewFlat = skinViewBtn("平面图", viewGroup, true);
+        skinView3d = skinViewBtn("3D", viewGroup, false);
+        Region toolSpacer = new Region();
+        HBox.setHgrow(toolSpacer, Priority.ALWAYS);
+        HBox toolRow = new HBox(6, skinToolPencil, skinToolEraser, skinToolPicker, skinToolFill,
+                toolSpacer, skinViewFlat, skinView3d);
+        toolRow.setAlignment(Pos.CENTER_LEFT);
+
+        skinColorPicker = new ColorPicker(Color.web("#3b82f6"));
+        skinColorPicker.getStyleClass().add("dark-box");
+        skinColorPicker.setPrefWidth(104);
+        skinUndoBtn = new Button("撤销");
+        skinUndoBtn.getStyleClass().add("ghost-btn");
+        skinUndoBtn.setOnAction(e -> undoSkin());
+        skinRedoBtn = new Button("重做");
+        skinRedoBtn.getStyleClass().add("ghost-btn");
+        skinRedoBtn.setOnAction(e -> redoSkin());
+        updateSkinUndoButtons();
+        HBox colorRow = new HBox(6);
+        colorRow.setAlignment(Pos.CENTER_LEFT);
+        colorRow.getChildren().add(skinColorPicker);
+        String[] preset = {"#ffffff", "#1f1f1f", "#f2c29b", "#8b5a3c", "#3b82f6", "#ef4444"};
+        for (String hex : preset) {
+            Button sw = new Button();
+            sw.setMinSize(18, 18);
+            sw.setPrefSize(18, 18);
+            sw.setStyle("-fx-background-color:" + hex + "; -fx-background-radius: 5; -fx-cursor: hand;"
+                    + "-fx-border-color: rgba(0,0,0,0.28); -fx-border-radius: 5; -fx-padding: 0;");
+            sw.setOnAction(e -> skinColorPicker.setValue(Color.web(hex)));
+            colorRow.getChildren().add(sw);
+        }
+        colorRow.getChildren().addAll(skinUndoBtn, skinRedoBtn);
+
+        /* ---- 画布 ---- */
+        skinCanvas = new Canvas(64 * SKIN_ZOOM, 64 * SKIN_ZOOM);
+        skinCanvas.setCursor(Cursor.CROSSHAIR);
+        skinCanvas.setOnMousePressed(e -> {
+            int x = skinPointX(e.getX()), y = skinPointY(e.getY());
+            if (e.getButton() == MouseButton.SECONDARY || "picker".equals(skinTool())) {
+                pickSkinColor(x, y);
+                return;
+            }
+            if (e.getButton() != MouseButton.PRIMARY) return;
+            pushSkinUndo();
+            if ("fill".equals(skinTool())) {
+                skinFloodFill(x, y, skinArgb());
+            } else {
+                skinPaint(x, y, "eraser".equals(skinTool()) ? 0 : skinArgb());
+                skinLastX = x;
+                skinLastY = y;
+            }
+            redrawSkin();
+            updateSkinStatus(x, y);
+        });
+        skinCanvas.setOnMouseDragged(e -> {
+            int x = skinPointX(e.getX()), y = skinPointY(e.getY());
+            updateSkinStatus(x, y);
+            if (!e.isPrimaryButtonDown()) return;
+            String tool = skinTool();
+            if ("picker".equals(tool) || "fill".equals(tool)) return;
+            int argb = "eraser".equals(tool) ? 0 : skinArgb();
+            if (skinLastX >= 0) skinLine(skinLastX, skinLastY, x, y, argb);
+            else skinPaint(x, y, argb);
+            skinLastX = x;
+            skinLastY = y;
+            redrawSkin();
+        });
+        skinCanvas.setOnMouseReleased(e -> {
+            skinLastX = -1;
+            skinLastY = -1;
+        });
+        skinCanvas.setOnMouseMoved(e -> updateSkinStatus(skinPointX(e.getX()), skinPointY(e.getY())));
+        skinCanvas.setOnMouseExited(e -> updateSkinStatusHint());
+
+        skin3dCanvas = new Canvas(64 * SKIN_ZOOM, 64 * SKIN_ZOOM);
+        skin3dCanvas.setCursor(Cursor.OPEN_HAND);
+        skin3dCanvas.setVisible(false);
+        skin3dCanvas.setOnMousePressed(e -> {
+            skinDragX = e.getX();
+            skinDragY = e.getY();
+            skin3dCanvas.setCursor(Cursor.CLOSED_HAND);
+        });
+        skin3dCanvas.setOnMouseDragged(e -> {
+            skinYaw += (e.getX() - skinDragX) * 0.7;
+            skinPitch = Math.max(-35, Math.min(35, skinPitch + (e.getY() - skinDragY) * 0.4));
+            skinDragX = e.getX();
+            skinDragY = e.getY();
+            renderSkin3d();
+        });
+        skin3dCanvas.setOnMouseReleased(e -> skin3dCanvas.setCursor(Cursor.OPEN_HAND));
+        skin3dCanvas.setOnMouseClicked(e -> {
+            if (e.getClickCount() == 2) {
+                skinYaw = -26;
+                skinPitch = 8;
+                renderSkin3d();
+            }
+        });
+
+        StackPane canvasBox = new StackPane(skinCanvas, skin3dCanvas);
+        canvasBox.setPadding(new Insets(10));
+        canvasBox.setStyle("-fx-background-color: rgba(8, 18, 24, 0.5); -fx-background-radius: 14;");
+
+        viewGroup.selectedToggleProperty().addListener((o, ov, nv) -> {
+            if (nv == null && ov != null) {
+                ov.setSelected(true);
+                return;
+            }
+            boolean d3 = nv == skinView3d;
+            skinCanvas.setVisible(!d3);
+            skin3dCanvas.setVisible(d3);
+            if (d3) renderSkin3d();
+            else redrawSkin();
+            updateSkinStatusHint();
+        });
+
+        skinEditorStatus = new Label();
+        skinEditorStatus.getStyleClass().addAll("muted", "small");
+        skinEditorStatus.setWrapText(true);
+        updateSkinStatusHint();
+
+        VBox canvasCard = new VBox(10, toolRow, colorRow, canvasBox);
+        canvasCard.getStyleClass().add("card");
+        canvasCard.setStyle("-fx-padding: 14;");
+        VBox left = new VBox(10, title, sub, canvasCard, skinEditorStatus);
+
+        /* ---- 右侧：预览 ---- */
+        skinHeadPreview = new ImageView();
+        skinHeadPreview.setFitWidth(64);
+        skinHeadPreview.setFitHeight(64);
+        skinHeadPreview.setSmooth(false);
+        skinBodyPreview = new ImageView();
+        skinBodyPreview.setFitWidth(64);
+        skinBodyPreview.setFitHeight(128);
+        skinBodyPreview.setSmooth(false);
+        Label headLb = new Label("头像");
+        headLb.getStyleClass().addAll("muted-2", "small");
+        Label bodyLb = new Label("正面");
+        bodyLb.getStyleClass().addAll("muted-2", "small");
+        VBox headBox = new VBox(6, headLb, skinHeadPreview);
+        headBox.setAlignment(Pos.TOP_CENTER);
+        VBox bodyBox = new VBox(6, bodyLb, skinBodyPreview);
+        bodyBox.setAlignment(Pos.TOP_CENTER);
+        HBox pvRow = new HBox(20, headBox, bodyBox);
+        pvRow.setAlignment(Pos.CENTER_LEFT);
+        Label pvTitle = new Label("预览");
+        pvTitle.getStyleClass().add("h2");
+        VBox previewCard = new VBox(10, pvTitle, pvRow);
+        previewCard.getStyleClass().add("card");
+        previewCard.setStyle("-fx-padding: 14;");
+
+        /* ---- 右侧：模板 ---- */
+        Label tplTitle = new Label("模板");
+        tplTitle.getStyleClass().add("h2");
+        Button tplBlank = skinTplBtn("空白");
+        tplBlank.setOnAction(e -> loadSkinTemplate("blank"));
+        Button tplSteve = skinTplBtn("Steve");
+        tplSteve.setOnAction(e -> loadSkinTemplate("steve"));
+        Button tplAlex = skinTplBtn("Alex");
+        tplAlex.setOnAction(e -> loadSkinTemplate("alex"));
+        Button tplCurrent = skinTplBtn("当前皮肤");
+        tplCurrent.setOnAction(e -> loadSkinTemplate("current"));
+        FlowPane tplGrid = new FlowPane(8, 8, tplBlank, tplSteve, tplAlex, tplCurrent);
+        tplGrid.setPrefWrapLength(240);
+        Button importBtn = new Button("导入 PNG…");
+        importBtn.getStyleClass().add("ghost-btn");
+        importBtn.setMaxWidth(Double.MAX_VALUE);
+        importBtn.setOnAction(e -> onSkinEditorImport());
+        VBox tplCard = new VBox(10, tplTitle, tplGrid, importBtn);
+        tplCard.getStyleClass().add("card");
+        tplCard.setStyle("-fx-padding: 14;");
+
+        /* ---- 右侧：保存 ---- */
+        Label saveTitle = new Label("保存");
+        saveTitle.getStyleClass().add("h2");
+        Button applyBtn = new Button("保存并应用");
+        applyBtn.getStyleClass().add("accent-btn");
+        applyBtn.setMaxWidth(Double.MAX_VALUE);
+        applyBtn.setOnAction(e -> applySkinFromEditor());
+        Button exportBtn = new Button("导出 PNG…");
+        exportBtn.getStyleClass().add("ghost-btn");
+        exportBtn.setMaxWidth(Double.MAX_VALUE);
+        exportBtn.setOnAction(e -> exportSkin());
+        skinSavedNote = new Label();
+        skinSavedNote.getStyleClass().addAll("muted-2", "small");
+        skinSavedNote.setWrapText(true);
+        VBox saveCard = new VBox(10, saveTitle, applyBtn, exportBtn, skinSavedNote);
+        saveCard.getStyleClass().add("card");
+        saveCard.setStyle("-fx-padding: 14;");
+
+        VBox right = new VBox(10, previewCard, tplCard, saveCard);
+        right.setPrefWidth(286);
+        right.setMinWidth(266);
+
+        HBox body = new HBox(18, left, right);
+        body.setAlignment(Pos.TOP_LEFT);
+        HBox.setHgrow(left, Priority.ALWAYS);
+
+        VBox panel = new VBox(body);
+        panel.getStyleClass().add("panel");
+        panel.setStyle("-fx-padding: 16;");
+        ScrollPane scroll = new ScrollPane(panel);
+        wrapScroll(scroll);
+        VBox page = new VBox(scroll);
+        VBox.setVgrow(scroll, Priority.ALWAYS);
+
+        initSkinEditor();
+        return page;
+    }
+
+    private ToggleButton skinToolBtn(String text, ToggleGroup g, boolean sel) {
+        ToggleButton b = new ToggleButton(text);
+        b.getStyleClass().add("chip");
+        b.setToggleGroup(g);
+        b.setSelected(sel);
+        return b;
+    }
+
+    private Button skinTplBtn(String text) {
+        Button b = new Button(text);
+        b.getStyleClass().add("ghost-btn");
+        b.setMinWidth(112);
+        return b;
+    }
+
+    private ToggleButton skinViewBtn(String text, ToggleGroup g, boolean sel) {
+        ToggleButton b = new ToggleButton(text);
+        b.getStyleClass().add("chip");
+        b.setStyle("-fx-padding: 6 10; -fx-font-size: 11px;");
+        b.setToggleGroup(g);
+        b.setSelected(sel);
+        return b;
+    }
+
+    /** 打开皮肤页时的初始画布：优先已保存/导入的自定义皮肤，否则 Steve */
+    private void initSkinEditor() {
+        Image img = currentSkinImage();
+        if (img != null) loadSkinImage(img);
+        redrawSkin();
+        updateSkinSavedNote();
+    }
+
+    /** 读入一张皮肤图（支持 64×64 / 64×32 及同比例高清），64×32 自动镜像补齐左臂左腿 */
+    private boolean loadSkinImage(Image img) {
+        if (img == null || img.isError()) return false;
+        int w = (int) img.getWidth(), h = (int) img.getHeight();
+        if (w < 64 || w % 64 != 0 || (h != w && h != w / 2)) return false;
+        int scale = w / 64, half = scale / 2;
+        PixelReader r = img.getPixelReader();
+        for (int y = 0; y < 64; y++) {
+            for (int x = 0; x < 64; x++) {
+                int sx = Math.min(w - 1, x * scale + half);
+                int sy = Math.min(h - 1, y * scale + half);
+                skinPixels[y * 64 + x] = r.getArgb(sx, sy);
+            }
+        }
+        if (h * 2 <= w) {   // 64×32 旧版皮肤：清空下半区，再由右臂/右腿镜像出左臂/左腿
+            for (int i = 32 * 64; i < 64 * 64; i++) skinPixels[i] = 0;
+            mirrorSkinBlock(40, 16, 32, 48);
+            mirrorSkinBlock(0, 16, 16, 48);
+        }
+        return true;
+    }
+
+    /** 把 src 处 16×16 区块水平镜像复制到 dst（旧版皮肤补全左臂/左腿） */
+    private void mirrorSkinBlock(int sx, int sy, int dx, int dy) {
+        for (int y = 0; y < 16; y++) {
+            for (int x = 0; x < 16; x++) {
+                skinPixels[(dy + y) * 64 + dx + x] = skinPixels[(sy + y) * 64 + sx + (15 - x)];
+            }
+        }
+    }
+
+    private Image currentSkinImage() {
+        try {
+            if (customSkinFile != null && !customSkinFile.isBlank()) {
+                Path p = Path.of(customSkinFile);
+                if (Files.isRegularFile(p)) {
+                    Image img = new Image(p.toUri().toString());
+                    if (!img.isError()) return img;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return skinResource("alex".equals(offlineSkin) ? "alex.png" : "steve.png");
+    }
+
+    private Image skinResource(String file) {
+        try (var in = App.class.getResourceAsStream("/skins/" + file)) {
+            return in == null ? null : new Image(in);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private void loadSkinTemplate(String kind) {
+        if ("blank".equals(kind)) {
+            pushSkinUndo();
+            for (int i = 0; i < skinPixels.length; i++) skinPixels[i] = 0;
+            redrawSkin();
+            skinEditorStatus.setText("模板：空白画布 · 可以直接开始画");
+            return;
+        }
+        Image img;
+        if ("steve".equals(kind)) img = skinResource("steve.png");
+        else if ("alex".equals(kind)) img = skinResource("alex.png");
+        else img = currentSkinImage();
+        if (img == null || img.isError()) {
+            showToast("模板加载失败", true);
+            return;
+        }
+        pushSkinUndo();
+        if (loadSkinImage(img)) {
+            redrawSkin();
+            skinEditorStatus.setText("模板：" + ("steve".equals(kind) ? "Steve"
+                    : "alex".equals(kind) ? "Alex" : "当前皮肤"));
+        }
+    }
+
+    private String skinTool() {
+        if (skinToolEraser != null && skinToolEraser.isSelected()) return "eraser";
+        if (skinToolPicker != null && skinToolPicker.isSelected()) return "picker";
+        if (skinToolFill != null && skinToolFill.isSelected()) return "fill";
+        return "pencil";
+    }
+
+    private int skinArgb() {
+        Color c = skinColorPicker == null ? Color.WHITE : skinColorPicker.getValue();
+        if (c == null) c = Color.WHITE;
+        return 0xFF000000
+                | ((int) Math.round(c.getRed() * 255) << 16)
+                | ((int) Math.round(c.getGreen() * 255) << 8)
+                | (int) Math.round(c.getBlue() * 255);
+    }
+
+    private static int skinPointX(double mouseX) {
+        return Math.max(0, Math.min(63, (int) (mouseX / SKIN_ZOOM)));
+    }
+
+    private static int skinPointY(double mouseY) {
+        return Math.max(0, Math.min(63, (int) (mouseY / SKIN_ZOOM)));
+    }
+
+    private void pickSkinColor(int x, int y) {
+        int argb = skinPixels[y * 64 + x];
+        int a = (argb >>> 24) & 0xFF;
+        if (a == 0) {
+            skinEditorStatus.setText("吸管：该像素是透明的");
+            return;
+        }
+        skinColorPicker.setValue(Color.rgb((argb >> 16) & 0xFF, (argb >> 8) & 0xFF, argb & 0xFF));
+        skinEditorStatus.setText("吸管：已取色 #" + String.format("%06X", argb & 0xFFFFFF));
+    }
+
+    private void skinPaint(int x, int y, int argb) {
+        skinPixels[y * 64 + x] = argb;
+    }
+
+    /** Bresenham：把拖动路径上经过的每个像素都填上，避免快速拖动断点 */
+    private void skinLine(int x0, int y0, int x1, int y1, int argb) {
+        int dx = Math.abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+        int dy = -Math.abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+        int err = dx + dy;
+        while (true) {
+            skinPaint(x0, y0, argb);
+            if (x0 == x1 && y0 == y1) break;
+            int e2 = 2 * err;
+            if (e2 >= dy) { err += dy; x0 += sx; }
+            if (e2 <= dx) { err += dx; y0 += sy; }
+        }
+    }
+
+    /** 油漆桶：把与起点同色的连通区域整体替换 */
+    private void skinFloodFill(int sx, int sy, int argb) {
+        int target = skinPixels[sy * 64 + sx];
+        if (target == argb) return;
+        ArrayDeque<Integer> stack = new ArrayDeque<>();
+        stack.push(sy * 64 + sx);
+        while (!stack.isEmpty()) {
+            int idx = stack.pop();
+            if (skinPixels[idx] != target) continue;
+            skinPixels[idx] = argb;
+            int x = idx % 64, y = idx / 64;
+            if (x > 0) stack.push(idx - 1);
+            if (x < 63) stack.push(idx + 1);
+            if (y > 0) stack.push(idx - 64);
+            if (y < 63) stack.push(idx + 64);
+        }
+    }
+
+    private void pushSkinUndo() {
+        skinUndoStack.push(skinPixels.clone());
+        while (skinUndoStack.size() > 50) skinUndoStack.removeLast();
+        skinRedoStack.clear();
+        updateSkinUndoButtons();
+    }
+
+    private void undoSkin() {
+        if (skinUndoStack.isEmpty()) return;
+        skinRedoStack.push(skinPixels.clone());
+        System.arraycopy(skinUndoStack.pop(), 0, skinPixels, 0, skinPixels.length);
+        updateSkinUndoButtons();
+        redrawSkin();
+    }
+
+    private void redoSkin() {
+        if (skinRedoStack.isEmpty()) return;
+        skinUndoStack.push(skinPixels.clone());
+        System.arraycopy(skinRedoStack.pop(), 0, skinPixels, 0, skinPixels.length);
+        updateSkinUndoButtons();
+        redrawSkin();
+    }
+
+    private void updateSkinUndoButtons() {
+        if (skinUndoBtn != null) skinUndoBtn.setDisable(skinUndoStack.isEmpty());
+        if (skinRedoBtn != null) skinRedoBtn.setDisable(skinRedoStack.isEmpty());
+    }
+
+    private void redrawSkin() {
+        if (skinCanvas == null) return;
+        skinFaceTexCache.clear();   // 像素变了：3D 面贴图缓存失效
+        GraphicsContext g = skinCanvas.getGraphicsContext2D();
+        int size = 64 * SKIN_ZOOM;
+        g.clearRect(0, 0, size, size);
+        // 透明区域棋盘格
+        int cs = SKIN_ZOOM * 2;
+        for (int y = 0; y < size; y += cs) {
+            for (int x = 0; x < size; x += cs) {
+                g.setFill(((x / cs) + (y / cs)) % 2 == 0 ? Color.web("#233440") : Color.web("#1a2830"));
+                g.fillRect(x, y, cs, cs);
+            }
+        }
+        // 像素
+        for (int y = 0; y < 64; y++) {
+            for (int x = 0; x < 64; x++) {
+                int argb = skinPixels[y * 64 + x];
+                int a = (argb >>> 24) & 0xFF;
+                if (a == 0) continue;
+                g.setFill(Color.rgb((argb >> 16) & 0xFF, (argb >> 8) & 0xFF, argb & 0xFF, a / 255.0));
+                g.fillRect(x * SKIN_ZOOM, y * SKIN_ZOOM, SKIN_ZOOM, SKIN_ZOOM);
+            }
+        }
+        // 1px 网格 + 每 8px 分区线
+        g.setLineWidth(1);
+        for (int i = 0; i <= 64; i++) {
+            g.setStroke(i % 8 == 0 ? Color.rgb(255, 255, 255, 0.30) : Color.rgb(255, 255, 255, 0.09));
+            double p = i * SKIN_ZOOM + 0.5;
+            g.strokeLine(p, 0, p, size);
+            g.strokeLine(0, p, size, p);
+        }
+        renderSkinPreviews();
+    }
+
+    private void renderSkinPreviews() {
+        if (skinHeadPreview != null) skinHeadPreview.setImage(scalePixels(headFromPixels(), 8, 8, 8));
+        if (skinBodyPreview != null) skinBodyPreview.setImage(scalePixels(frontFromPixels(), 16, 32, 4));
+    }
+
+    /** 头像 8×8：头部正面 + 帽子层叠加 */
+    private int[] headFromPixels() {
+        int[] out = new int[64];
+        for (int y = 0; y < 8; y++) {
+            for (int x = 0; x < 8; x++) {
+                int base = skinPixels[(8 + y) * 64 + 8 + x];
+                int top = skinPixels[(8 + y) * 64 + 40 + x];
+                out[y * 8 + x] = overArgb(top, base);
+            }
+        }
+        return out;
+    }
+
+    /** 正面 16×32：头 + 身体 + 双臂 + 双腿（含帽子层） */
+    private int[] frontFromPixels() {
+        int[] out = new int[16 * 32];
+        copySkinRect(out, 4, 20, 4, 12, 4, 20);    // 右腿（身体正下方）
+        copySkinRect(out, 8, 20, 4, 12, 20, 52);   // 左腿
+        copySkinRect(out, 0, 8, 4, 12, 44, 20);    // 右臂
+        copySkinRect(out, 12, 8, 4, 12, 36, 52);   // 左臂
+        copySkinRect(out, 4, 8, 8, 12, 20, 20);    // 身体
+        copySkinRect(out, 4, 0, 8, 8, 8, 8);       // 头
+        for (int y = 0; y < 8; y++) {              // 帽子层
+            for (int x = 0; x < 8; x++) {
+                int base = out[y * 16 + 4 + x];
+                int top = skinPixels[(8 + y) * 64 + 40 + x];
+                out[y * 16 + 4 + x] = overArgb(top, base);
+            }
+        }
+        return out;
+    }
+
+    private void copySkinRect(int[] dst, int dx, int dy, int w, int h, int sx, int sy) {
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                dst[(dy + y) * 16 + dx + x] = skinPixels[(sy + y) * 64 + sx + x];
+            }
+        }
+    }
+
+    /** 非预乘 ARGB 的 over 叠加（top 盖在 base 上） */
+    private static int overArgb(int top, int base) {
+        int a = (top >>> 24) & 0xFF;
+        if (a == 0) return base;
+        if (a == 255) return top;
+        int ba = (base >>> 24) & 0xFF;
+        if (ba == 0) return top;
+        return blendArgb(top, a, base);
+    }
+
+    /** 整数倍最近邻放大成图片，保证像素锐利 */
+    private static Image scalePixels(int[] src, int w, int h, int factor) {
+        WritableImage img = new WritableImage(w * factor, h * factor);
+        PixelWriter pw = img.getPixelWriter();
+        for (int y = 0; y < h * factor; y++) {
+            for (int x = 0; x < w * factor; x++) {
+                pw.setArgb(x, y, src[(y / factor) * w + (x / factor)]);
+            }
+        }
+        return img;
+    }
+
+    /* ==================== 皮肤 3D 模型预览 ==================== */
+
+    /** 立方体部件：中心坐标 / 长宽深 / 贴图区域边长 / 六面贴图起点（top,bottom,right,front,left,back） */
+    private record SkinBox(double cx, double cy, double cz, double w, double h, double d,
+                           int tw, int th, int td, int[] t) { }
+
+    private record SkinFace(Image tex, double[] p0, double[] p1, double[] p2, double[] n) { }
+
+    private record SkinProj(Image tex, double x0, double y0, double x1, double y1,
+                            double x2, double y2, double z) { }
+
+    /** 标准 64×64 皮肤拼成的角色：头（含帽子层）、身体、双臂、双腿 */
+    private static List<SkinBox> skin3dBoxes() {
+        List<SkinBox> list = new ArrayList<>();
+        list.add(new SkinBox(0, 28, 0, 8, 8, 8, 8, 8, 8,
+                new int[]{8, 0, 16, 0, 0, 8, 8, 8, 16, 8, 24, 8}));
+        list.add(new SkinBox(0, 28, 0, 8.4, 8.4, 8.4, 8, 8, 8,
+                new int[]{40, 0, 48, 0, 32, 8, 40, 8, 48, 8, 56, 8}));   // 帽子/第二层
+        list.add(new SkinBox(0, 18, 0, 8, 12, 4, 8, 12, 4,
+                new int[]{20, 16, 28, 16, 16, 20, 20, 20, 28, 20, 32, 20}));
+        list.add(new SkinBox(-6, 18, 0, 4, 12, 4, 4, 12, 4,
+                new int[]{44, 16, 48, 16, 40, 20, 44, 20, 48, 20, 52, 20}));
+        list.add(new SkinBox(6, 18, 0, 4, 12, 4, 4, 12, 4,
+                new int[]{36, 48, 40, 48, 32, 52, 36, 52, 40, 52, 44, 52}));
+        list.add(new SkinBox(-2, 6, 0, 4, 12, 4, 4, 12, 4,
+                new int[]{4, 16, 8, 16, 0, 20, 4, 20, 8, 20, 12, 20}));
+        list.add(new SkinBox(2, 6, 0, 4, 12, 4, 4, 12, 4,
+                new int[]{20, 48, 24, 48, 16, 52, 20, 52, 24, 52, 28, 52}));
+        return list;
+    }
+
+    /** 用正交投影 + 画家算法把角色画到 3D 画布；可按住拖动旋转、双击复位 */
+    private void renderSkin3d() {
+        if (skin3dCanvas == null) return;
+        GraphicsContext g = skin3dCanvas.getGraphicsContext2D();
+        int size = 64 * SKIN_ZOOM;
+        g.setTransform(1, 0, 0, 1, 0, 0);
+        g.clearRect(0, 0, size, size);
+        g.setImageSmoothing(false);
+
+        double scale = 9.6;
+        double cx = size / 2.0;
+        double cy = size / 2.0 + 8;
+        double feetY = cy + 16 * scale;
+        g.setFill(Color.rgb(0, 0, 0, 0.22));
+        g.fillOval(cx - 8 * scale, feetY - 10, 16 * scale, 20);
+
+        List<SkinFace> faces = new ArrayList<>();
+        for (SkinBox b : skin3dBoxes()) addSkinBoxFaces(faces, b);
+
+        double yaw = Math.toRadians(skinYaw), pitch = Math.toRadians(skinPitch);
+        double cyw = Math.cos(yaw), syw = Math.sin(yaw);
+        double cpt = Math.cos(pitch), spt = Math.sin(pitch);
+
+        List<SkinProj> projs = new ArrayList<>();
+        for (SkinFace f : faces) {
+            double[] n = rotateSkinPoint(f.n, 0, cyw, syw, cpt, spt);
+            if (n[2] <= 0) continue;   // 背面剔除
+            double[] a = rotateSkinPoint(f.p0, 16, cyw, syw, cpt, spt);
+            double[] b = rotateSkinPoint(f.p1, 16, cyw, syw, cpt, spt);
+            double[] c = rotateSkinPoint(f.p2, 16, cyw, syw, cpt, spt);
+            projs.add(new SkinProj(f.tex,
+                    cx + a[0] * scale, cy - a[1] * scale,
+                    cx + b[0] * scale, cy - b[1] * scale,
+                    cx + c[0] * scale, cy - c[1] * scale,
+                    (a[2] + b[2] + c[2]) / 3));
+        }
+        projs.sort((a, b) -> Double.compare(a.z(), b.z()));   // 远的先画
+        for (SkinProj p : projs) drawSkinFace(g, p);
+        g.setTransform(1, 0, 0, 1, 0, 0);
+    }
+
+    private static double[] rotateSkinPoint(double[] p, double cy, double cyw, double syw,
+                                            double cpt, double spt) {
+        double x = p[0], y = p[1] - cy, z = p[2];
+        double x1 = x * cyw - z * syw;     // 绕 Y 轴旋转（左右转头）
+        double z1 = x * syw + z * cyw;
+        double y2 = y * cpt - z1 * spt;    // 绕 X 轴旋转（俯仰）
+        double z2 = y * spt + z1 * cpt;
+        return new double[]{x1, y2, z2};
+    }
+
+    /** 把一个部件的 6 个面加入待绘制列表（每个面带贴图与法线） */
+    private void addSkinBoxFaces(List<SkinFace> out, SkinBox b) {
+        double x0 = b.cx - b.w / 2, x1 = b.cx + b.w / 2;
+        double y0 = b.cy - b.h / 2, y1 = b.cy + b.h / 2;
+        double z0 = b.cz - b.d / 2, z1 = b.cz + b.d / 2;
+        int[] t = b.t;
+        // 顶面 / 底面
+        out.add(new SkinFace(skinFaceTex(t[0], t[1], b.tw, b.td),
+                new double[]{x0, y1, z0}, new double[]{x1, y1, z0}, new double[]{x0, y1, z1},
+                new double[]{0, 1, 0}));
+        out.add(new SkinFace(skinFaceTex(t[2], t[3], b.tw, b.td),
+                new double[]{x0, y0, z1}, new double[]{x1, y0, z1}, new double[]{x0, y0, z0},
+                new double[]{0, -1, 0}));
+        // 右侧 / 正面 / 左侧 / 背面
+        out.add(new SkinFace(skinFaceTex(t[4], t[5], b.td, b.th),
+                new double[]{x1, y1, z1}, new double[]{x1, y1, z0}, new double[]{x1, y0, z1},
+                new double[]{1, 0, 0}));
+        out.add(new SkinFace(skinFaceTex(t[6], t[7], b.tw, b.th),
+                new double[]{x0, y1, z1}, new double[]{x1, y1, z1}, new double[]{x0, y0, z1},
+                new double[]{0, 0, 1}));
+        out.add(new SkinFace(skinFaceTex(t[8], t[9], b.td, b.th),
+                new double[]{x0, y1, z0}, new double[]{x0, y1, z1}, new double[]{x0, y0, z0},
+                new double[]{-1, 0, 0}));
+        out.add(new SkinFace(skinFaceTex(t[10], t[11], b.tw, b.th),
+                new double[]{x1, y1, z0}, new double[]{x0, y1, z0}, new double[]{x1, y0, z0},
+                new double[]{0, 0, -1}));
+    }
+
+    /** 从 64×64 像素里裁一块贴图（带缓存，编辑后清空） */
+    private Image skinFaceTex(int x, int y, int w, int h) {
+        String key = x + "," + y + "," + w + "," + h;
+        Image cached = skinFaceTexCache.get(key);
+        if (cached != null) return cached;
+        WritableImage img = new WritableImage(w, h);
+        PixelWriter pw = img.getPixelWriter();
+        for (int j = 0; j < h; j++) {
+            for (int i = 0; i < w; i++) {
+                int sx = Math.max(0, Math.min(63, x + i));
+                int sy = Math.max(0, Math.min(63, y + j));
+                pw.setArgb(i, j, skinPixels[sy * 64 + sx]);
+            }
+        }
+        skinFaceTexCache.put(key, img);
+        return img;
+    }
+
+    /** 正交投影下矩形面是平行四边形：用仿射变换把整块贴图直接画上去 */
+    private static void drawSkinFace(GraphicsContext g, SkinProj f) {
+        double tw = f.tex.getWidth(), th = f.tex.getHeight();
+        g.setTransform((f.x1 - f.x0) / tw, (f.y1 - f.y0) / tw,
+                (f.x2 - f.x0) / th, (f.y2 - f.y0) / th,
+                f.x0, f.y0);
+        g.drawImage(f.tex, 0, 0);
+    }
+
+    private static String skinRegionName(int x, int y) {
+        if (x >= 8 && x < 16 && y >= 8 && y < 16) return "头部正面";
+        if (x >= 40 && x < 48 && y >= 8 && y < 16) return "帽子层";
+        if (x >= 20 && x < 28 && y >= 20 && y < 32) return "身体正面";
+        if (x >= 44 && x < 48 && y >= 20 && y < 32) return "右臂正面";
+        if (x >= 36 && x < 40 && y >= 52 && y < 64) return "左臂正面";
+        if (x >= 4 && x < 8 && y >= 20 && y < 32) return "右腿正面";
+        if (x >= 20 && x < 24 && y >= 52 && y < 64) return "左腿正面";
+        return "皮肤贴图";
+    }
+
+    private void updateSkinStatus(int x, int y) {
+        if (skinEditorStatus == null) return;
+        String tool = switch (skinTool()) {
+            case "eraser" -> "橡皮";
+            case "picker" -> "吸管";
+            case "fill" -> "填充";
+            default -> "铅笔";
+        };
+        skinEditorStatus.setText(tool + " · 像素 (" + x + ", " + y + ") · " + skinRegionName(x, y));
+    }
+
+    private void updateSkinStatusHint() {
+        if (skinEditorStatus == null) return;
+        if (skinView3d != null && skinView3d.isSelected()) {
+            skinEditorStatus.setText("3D 模型 · 按住左键拖动旋转，双击复位；切到「平面图」可继续绘制");
+        } else {
+            skinEditorStatus.setText("铅笔 · 左键绘制，右键取色；撤销/重做可回退每一步");
+        }
+    }
+
+    private void onSkinEditorImport() {
+        FileChooser fc = new FileChooser();
+        fc.setTitle("导入皮肤 PNG");
+        fc.getExtensionFilters().add(new FileChooser.ExtensionFilter("皮肤图片 (*.png)", "*.png"));
+        File f = fc.showOpenDialog(mainStage);
+        if (f == null) return;
+        try {
+            Image img = new Image(f.toURI().toString());
+            if (img.isError()) throw new IOException("无法读取该图片");
+            int w = (int) img.getWidth(), h = (int) img.getHeight();
+            if (w < 64 || w % 64 != 0 || (h != w && h != w / 2)) {
+                alert("皮肤尺寸不支持", "皮肤图片必须是 64×64 或 64×32（或同比例高清），当前 " + w + "×" + h + "。");
+                return;
+            }
+            pushSkinUndo();
+            if (!loadSkinImage(img)) throw new IOException("皮肤尺寸不支持");
+            redrawSkin();
+            skinEditorStatus.setText("已导入：" + f.getName());
+        } catch (Exception ex) {
+            alert("导入皮肤失败", ex.getMessage());
+        }
+    }
+
+    /** 保存为 YHCL\skins\custom-skin.png，并切换离线皮肤为「自定义」 */
+    private void applySkinFromEditor() {
+        try {
+            Path dir = Launcher.appDir().resolve("skins");
+            Files.createDirectories(dir);
+            Path dest = dir.resolve("custom-skin.png");
+            ImageIO.write(skinBufferedImage(), "png", dest.toFile());
+            customSkinFile = dest.toString();
+            offlineSkin = "custom";
+            if (skinBox != null) skinBox.setValue("自定义");
+            refreshSkinPreview();
+            refreshHomeAvatar();
+            saveConfig();
+            updateSkinSavedNote();
+            showToast("皮肤已保存并应用到首页头像", false);
+            log("皮肤创作已保存：" + dest);
+        } catch (Exception ex) {
+            alert("保存皮肤失败", ex.getMessage());
+        }
+    }
+
+    private void exportSkin() {
+        FileChooser fc = new FileChooser();
+        fc.setTitle("导出皮肤 PNG");
+        fc.setInitialFileName("my-skin.png");
+        fc.getExtensionFilters().add(new FileChooser.ExtensionFilter("PNG 图片 (*.png)", "*.png"));
+        File f = fc.showSaveDialog(mainStage);
+        if (f == null) return;
+        try {
+            Path out = f.toPath();
+            if (!out.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".png"))
+                out = out.resolveSibling(out.getFileName() + ".png");
+            ImageIO.write(skinBufferedImage(), "png", out.toFile());
+            showToast("皮肤已导出", false);
+            log("皮肤已导出：" + out);
+        } catch (Exception ex) {
+            alert("导出皮肤失败", ex.getMessage());
+        }
+    }
+
+    private BufferedImage skinBufferedImage() {
+        BufferedImage bi = new BufferedImage(64, 64, BufferedImage.TYPE_INT_ARGB);
+        bi.setRGB(0, 0, 64, 64, skinPixels, 0, 64);
+        return bi;
+    }
+
+    private void updateSkinSavedNote() {
+        if (skinSavedNote == null) return;
+        boolean saved = false;
+        try {
+            saved = customSkinFile != null && !customSkinFile.isBlank() && Files.isRegularFile(Path.of(customSkinFile));
+        } catch (Exception ignored) {
+        }
+        skinSavedNote.setText(saved
+                ? "当前离线皮肤：" + Path.of(customSkinFile).getFileName() + "（保存会覆盖该文件）"
+                : "保存位置：YHCL\\skins\\custom-skin.png");
     }
 
     /* ==================== 日志页 ==================== */
@@ -6300,11 +9071,19 @@ public final class App extends Application {
         msLogoutBtn.setVisible(logged);
         msLogoutBtn.setManaged(logged);
         msLoginBtn.setText(logged ? "重新登录" : "Microsoft 正版登录");
+        // 登录后离线玩家名用不到，整组隐藏（注销后恢复）
         userField.setDisable(logged);
+        userField.setVisible(!logged);
+        userField.setManaged(!logged);
+        if (offlineTipLb != null) {
+            offlineTipLb.setVisible(!logged);
+            offlineTipLb.setManaged(!logged);
+        }
         if (yggdrNote != null) {
             yggdrNote.setText(ygg ? "已登录第三方账户：" + accountName + "（" + authApi + "）"
                     : "未登录第三方账户");
         }
+        refreshHomeAvatar();
     }
 
     /** 启动时用 refresh_token 静默续期 */
@@ -6331,6 +9110,8 @@ public final class App extends Application {
     /** 统一退出清理（关闭按钮 / 系统关闭 / 「退出启动器」模式共用）。清理全放后台线程做，FX 线程绝不阻塞 */
     private void shutdownLauncher() {
         saveConfig();
+        stopBgMusic();
+        if (smtc != null) { smtc.dispose(); smtc = null; }
         Thread t = new Thread(() -> {
             try { directTunnel.removeMapping(); } catch (Exception ignored) { }
             try { stopTerracotta(); } catch (Exception ignored) { }
@@ -6678,6 +9459,7 @@ public final class App extends Application {
                     applyGameWindowTitle(p.pid(), windowTitle.trim(), customInfo.trim());
                 Platform.runLater(() -> {
                     onDownloadEnd();
+                    pauseForGame();   // 游戏联动：启动即暂停背景音乐
                     statusLabel.setText("游戏运行中（PID " + p.pid() + "）");
                     if ("hide".equals(launcherVis) || "exit".equals(launcherVis)) {
                         log("等待游戏窗口出现后" + ("hide".equals(launcherVis) ? "隐藏启动器" : "退出启动器") + "…");
@@ -6696,6 +9478,7 @@ public final class App extends Application {
                     });
                 }
                 p.onExit().thenAccept(proc -> Platform.runLater(() -> {
+                    resumeAfterGame();   // 游戏联动：因游戏暂停的背景音乐继续播放
                     // 隐藏模式下游戏退出后恢复窗口
                     if ("hide".equals(launcherVis) && mainStage != null && !mainStage.isShowing()) {
                         mainStage.show();
@@ -6723,9 +9506,51 @@ public final class App extends Application {
     }
 
     /* ==================== 版本列表 / 安装 ==================== */
+    private StackPane mcLoading;   // MC 苦力怕加载动画覆盖层（懒创建）
+
+    /** MC 苦力怕脸加载动画：绿底方块 + 黑色眼嘴，脉动循环，显示在页面正中央 */
+    private StackPane buildMcLoading() {
+        Rectangle face = new Rectangle(76, 76, Color.web("#4CA52D"));
+        face.setArcWidth(12); face.setArcHeight(12);
+        Color black = Color.web("#111111");
+        Rectangle eyeL = new Rectangle(9, 9, 18, 18); eyeL.setFill(black);
+        Rectangle eyeR = new Rectangle(49, 9, 18, 18); eyeR.setFill(black);
+        Rectangle mouth = new Rectangle(29, 38, 18, 18); mouth.setFill(black);
+        Rectangle footL = new Rectangle(20, 56, 16, 12); footL.setFill(black);
+        Rectangle footR = new Rectangle(40, 56, 16, 12); footR.setFill(black);
+        Group creeper = new Group(face, eyeL, eyeR, mouth, footL, footR);
+        ScaleTransition pulse = new ScaleTransition(Duration.millis(650), creeper);
+        pulse.setToX(1.1); pulse.setToY(1.1);
+        pulse.setAutoReverse(true);
+        pulse.setCycleCount(Animation.INDEFINITE);
+        pulse.play();
+        Label tip = new Label("正在获取版本列表…");
+        tip.getStyleClass().addAll("muted", "small");
+        VBox box = new VBox(14, creeper, tip);
+        box.setAlignment(Pos.CENTER);
+        StackPane ov = new StackPane(box);
+        ov.setAlignment(Pos.CENTER);
+        ov.setMouseTransparent(true);   // 遮罩只做展示，不拦截点击（按钮加载时已 disable）
+        ov.getStyleClass().add("mc-loading");
+        return ov;
+    }
+
+    /** 显示/隐藏 MC 加载动画（页面正中央）；首次调用时挂到场景根 */
+    private void showMcLoading(boolean on) {
+        if (mcLoading == null) {
+            mcLoading = buildMcLoading();
+            javafx.scene.Parent r = mainStage.getScene().getRoot();
+            if (r instanceof StackPane sp) sp.getChildren().add(mcLoading);
+            else if (r instanceof Pane p) p.getChildren().add(mcLoading);
+        }
+        mcLoading.setVisible(on);
+        mcLoading.setManaged(on);
+    }
+
     private void onLoadManifest() {
         manifestBtn.setDisable(true);
-        manifestInfo.setText("正在获取版本列表…");
+        manifestInfo.setText(I18n.t("正在获取版本列表…"));
+        showMcLoading(true);
         pool.submit(() -> {
             try {
                 List<VersionEntry> list = mc.getManifest();
@@ -6740,12 +9565,15 @@ public final class App extends Application {
                 });
             } catch (Exception ex) {
                 Platform.runLater(() -> {
-                    manifestInfo.setText("获取失败");
+                    manifestInfo.setText(I18n.t("获取失败"));
                     log("获取版本列表失败：" + ex.getMessage());
                     alert("获取版本列表失败", ex.getMessage());
                 });
             } finally {
-                Platform.runLater(() -> manifestBtn.setDisable(false));
+                Platform.runLater(() -> {
+                    manifestBtn.setDisable(false);
+                    showMcLoading(false);
+                });
             }
         });
     }
@@ -6775,11 +9603,11 @@ public final class App extends Application {
         HBox head = new HBox(12, detailBack, detailTitle);
         head.setAlignment(Pos.CENTER_LEFT);
 
-        detailType = detailInfo("类型：-");
-        detailTime = detailInfo("发布时间：-");
-        detailJava = detailInfo("Java 要求：-");
-        detailSize = detailInfo("客户端大小：-");
-        detailInstalled = detailInfo("安装状态：-");
+        detailType = detailInfo(I18n.t("类型：") + "-");
+        detailTime = detailInfo(I18n.t("发布时间：") + "-");
+        detailJava = detailInfo(I18n.t("Java 要求：") + "-");
+        detailSize = detailInfo(I18n.t("客户端大小：") + "-");
+        detailInstalled = detailInfo(I18n.t("安装状态：") + "-");
         VBox infoCard = new VBox(8, detailType, detailTime, detailJava, detailSize, detailInstalled);
         infoCard.getStyleClass().add("card");
 
@@ -6852,17 +9680,17 @@ public final class App extends Application {
     /** 进入详情页：自动获取版本信息；加载器列表按需（选中时才拉取） */
     private void openDetail(VersionEntry v) {
         detailVersion = v;
-        detailTitle.setText("版本详情 · " + v.id);
-        detailType.setText("类型：" + switch (v.type) {
-            case "release" -> "正式版";
-            case "snapshot" -> "快照";
-            case "old_alpha", "old_beta" -> "远古版本";
+        detailTitle.setText(I18n.t("版本详情") + " · " + v.id);
+        detailType.setText(I18n.t("类型：") + switch (v.type) {
+            case "release" -> I18n.t("正式版");
+            case "snapshot" -> I18n.t("快照");
+            case "old_alpha", "old_beta" -> I18n.t("远古版本");
             default -> v.type;
         });
-        detailTime.setText("发布时间：获取中…");
-        detailJava.setText("Java 要求：获取中…");
-        detailSize.setText("客户端大小：获取中…");
-        detailInstalled.setText("安装状态：检查中…");
+        detailTime.setText(I18n.t("发布时间：获取中…"));
+        detailJava.setText(I18n.t("Java 要求：获取中…"));
+        detailSize.setText(I18n.t("客户端大小：获取中…"));
+        detailInstalled.setText(I18n.t("安装状态：检查中…"));
         detailProg.setProgress(0);
         detailStatus.setText("");
         detailInstallBtn.setDisable(false);
@@ -6870,31 +9698,31 @@ public final class App extends Application {
         for (String kind : List.of("fabric", "forge", "neoforge")) loaderListFuture(kind, v.id);
         loaderVanilla.setSelected(true);          // 重置为原版（互斥组自动取消其余）
         onLoaderKindChanged();
-        showPage(detailPage, "版本管理 / " + v.id);
+        showPage(detailPage, I18n.t("版本管理") + " / " + v.id);
 
         pool.submit(() -> {
             try {
                 MinecraftService.VersionMeta m = mc.fetchVersionMeta(v.url);
                 Platform.runLater(() -> {
                     String t = m.releaseTime();
-                    detailTime.setText("发布时间：" + (t.length() >= 10 ? t.substring(0, 10) : t));
-                    detailJava.setText("Java 要求：" + (m.javaVersion().isEmpty() ? "默认" : "Java " + m.javaVersion()));
-                    detailSize.setText("客户端大小：" +
+                    detailTime.setText(I18n.t("发布时间：") + (t.length() >= 10 ? t.substring(0, 10) : t));
+                    detailJava.setText(I18n.t("Java 要求：") + (m.javaVersion().isEmpty() ? I18n.t("默认") : "Java " + m.javaVersion()));
+                    detailSize.setText(I18n.t("客户端大小：") +
                             (m.clientSize() > 0 ? String.format("%.1f MB", m.clientSize() / 1048576.0) : "-"));
                 });
             } catch (Exception ex) {
                 Platform.runLater(() -> {
-                    detailTime.setText("版本信息获取失败：" + ex.getMessage());
-                    detailJava.setText("Java 要求：-");
-                    detailSize.setText("客户端大小：-");
+                    detailTime.setText(I18n.t("版本信息获取失败：") + ex.getMessage());
+                    detailJava.setText(I18n.t("Java 要求：") + "-");
+                    detailSize.setText(I18n.t("客户端大小：") + "-");
                 });
             }
 
             boolean inst = mc.getInstalled().contains(v.id);
             Platform.runLater(() -> {
-                detailInstalled.setText("安装状态：" + (inst ? "已安装" : "未安装"));
+                detailInstalled.setText(I18n.t("安装状态：") + (inst ? I18n.t("已安装") : I18n.t("未安装")));
                 if ("vanilla".equals(selectedLoader()))
-                    detailInstallBtn.setText(inst ? "重装原版" : "安 装");
+                    detailInstallBtn.setText(inst ? I18n.t("重装原版") : I18n.t("安 装"));
             });
         });
     }
@@ -6996,7 +9824,7 @@ public final class App extends Application {
                 Platform.runLater(() -> {
                     onDownloadEnd();
                     detailStatus.setText("安装完成：" + fId);
-                    detailInstalled.setText("安装状态：已安装");
+                    detailInstalled.setText(I18n.t("安装状态：已安装"));
                     refreshInstalled();
                     installedVerBox.getSelectionModel().select(fId);
                 });
@@ -7411,26 +10239,22 @@ public final class App extends Application {
     /* ==================== 杂项 ==================== */
         private void onDeleteVersion(String id) {
         if (id == null || id.isBlank()) { statusLabel.setText("没有可删除的版本"); return; }
-        Alert c = new Alert(Alert.AlertType.CONFIRMATION);
-        c.setTitle("删除版本");
-        c.setHeaderText(null);
-        c.setContentText("确定删除版本 " + id + " 吗？\n只删除 versions\\" + id + " 目录，存档和 mods 不受影响。");
-        c.showAndWait().filter(r -> r == ButtonType.OK).ifPresent(r -> {
-            statusLabel.setText("正在删除 " + id + "…");
-            pool.submit(() -> {
-                try {
-                    mc.deleteVersion(id);
-                    log("版本已删除：" + id);
-                                        Platform.runLater(() -> {
-                        refreshInstalled();
-                        refreshVerSelPage();   // 版本选择页同步移除该行
-                        statusLabel.setText("已删除：" + id);
-                    });
-                } catch (Exception ex) {
-                    log("删除版本失败：" + ex.getMessage());
-                    Platform.runLater(() -> statusLabel.setText("删除失败：" + ex.getMessage()));
-                }
-            });
+        if (!confirmWarning("即将删除版本 " + id + "：\nversions\\" + id
+                + " 目录将被永久删除（存档和 mods 不受影响），是否确定？")) return;
+        statusLabel.setText("正在删除 " + id + "…");
+        pool.submit(() -> {
+            try {
+                mc.deleteVersion(id);
+                log("版本已删除：" + id);
+                Platform.runLater(() -> {
+                    refreshInstalled();
+                    refreshVerSelPage();   // 版本选择页同步移除该行
+                    statusLabel.setText("已删除：" + id);
+                });
+            } catch (Exception ex) {
+                log("删除版本失败：" + ex.getMessage());
+                Platform.runLater(() -> statusLabel.setText("删除失败：" + ex.getMessage()));
+            }
         });
     }
 
@@ -7649,10 +10473,141 @@ public final class App extends Application {
         VBox cards = new VBox(14, row1, row2);
         VBox.setVgrow(cards, Priority.ALWAYS);
 
-        VBox panel = new VBox(14, head, cards);
+        /* ---- 我的服务器（Server List Ping：Motd / 在线人数 / 延迟） ---- */
+        Label srvTip = new Label("我的服务器");
+        srvTip.getStyleClass().add("muted");
+        srvNameField = new TextField();
+        srvNameField.setPromptText("名称（可选）");
+        srvNameField.getStyleClass().add("dark-box");
+        srvAddrField = new TextField();
+        srvAddrField.setPromptText("地址，如 mc.hypixel.net 或 ip:25565");
+        srvAddrField.getStyleClass().add("dark-box");
+        HBox.setHgrow(srvAddrField, Priority.ALWAYS);
+        srvAddrField.setOnAction(e -> addServer());   // 回车即添加
+        Button srvAddBtn = new Button("添加");
+        srvAddBtn.getStyleClass().add("accent-btn");
+        srvAddBtn.setOnAction(e -> addServer());
+        Button srvRefreshBtn = new Button("刷新全部");
+        srvRefreshBtn.getStyleClass().add("ghost-btn");
+        srvRefreshBtn.setOnAction(e -> refreshServers());
+        HBox addRow = new HBox(8, srvNameField, srvAddrField, srvAddBtn, srvRefreshBtn);
+        addRow.setAlignment(Pos.CENTER_LEFT);
+        srvCards = new VBox(8);
+        srvStatus = new Label("添加服务器后自动查询 Motd 与延迟");
+        srvStatus.getStyleClass().addAll("muted", "small");
+        VBox srvCard = new VBox(10, srvTip, addRow, srvCards, srvStatus);
+        srvCard.getStyleClass().add("card");
+        renderServers();   // 配置里已有的服务器先渲染出来（ping 由「刷新全部」或添加时触发）
+
+        VBox panel = new VBox(14, head, cards, srvCard);
         panel.getStyleClass().add("panel");
         VBox.setVgrow(panel, Priority.ALWAYS);
         return panel;
+    }
+
+    /* ==================== 我的服务器（Server List Ping） ==================== */
+
+    /** 添加服务器：地址必填（名称缺省用地址），重复地址忽略；入列后立即 ping */
+    private void addServer() {
+        String addr = srvAddrField.getText() == null ? "" : srvAddrField.getText().trim();
+        if (addr.isEmpty()) { showToast("请填写服务器地址", true); return; }
+        String name = srvNameField.getText() == null || srvNameField.getText().isBlank() ? addr : srvNameField.getText().trim();
+        synchronized (serverList) {
+            for (ServerEntry s : serverList) {
+                if (addr.equalsIgnoreCase(s.address)) { showToast("该服务器已在列表中", true); return; }
+            }
+            ServerEntry e = new ServerEntry();
+            e.name = name;
+            e.address = addr;
+            serverList.add(e);
+        }
+        srvNameField.clear();
+        srvAddrField.clear();
+        saveConfig();
+        renderServers();
+        refreshServers();
+    }
+
+    /** 删除服务器条目并保存 */
+    private void deleteServer(ServerEntry entry) {
+        synchronized (serverList) { serverList.remove(entry); }
+        saveConfig();
+        renderServers();
+    }
+
+    /** 重建服务器行（ping 状态归零为「…」）；空列表显示占位文案 */
+    private void renderServers() {
+        if (srvCards == null) return;
+        List<ServerEntry> items;
+        synchronized (serverList) { items = new ArrayList<>(serverList); }
+        srvCards.getChildren().clear();
+        if (items.isEmpty()) {
+            Label ph = new Label("还没有服务器：在上方输入地址添加，可查询 Motd、在线人数与延迟");
+            ph.getStyleClass().addAll("muted", "small");
+            srvCards.getChildren().add(ph);
+            if (srvStatus != null) srvStatus.setText("添加服务器后自动查询 Motd 与延迟");
+            return;
+        }
+        for (ServerEntry s : items) {
+            Label nm = new Label(s.name);
+            nm.getStyleClass().add("bold");
+            Label addr = new Label(s.address);
+            addr.getStyleClass().addAll("muted", "small");
+            Label ping = new Label("…");
+            ping.getStyleClass().add("small");
+            ping.setPrefWidth(64);
+            Label motd = new Label("等待查询…");
+            motd.getStyleClass().addAll("muted", "small");
+            motd.setMaxWidth(Double.MAX_VALUE);
+            HBox.setHgrow(motd, Priority.ALWAYS);
+            Button del = new Button("✕");
+            del.getStyleClass().add("ghost-btn");
+            del.setOnAction(e -> deleteServer(s));
+            HBox row = new HBox(10, nm, addr, ping, motd, del);
+            row.setAlignment(Pos.CENTER_LEFT);
+            row.getProperties().put("srvEntry", s);
+            row.getProperties().put("srvPing", ping);
+            row.getProperties().put("srvMotd", motd);
+            srvCards.getChildren().add(row);
+        }
+    }
+
+    /** 后台逐个 ping 全部服务器并回填对应行（4s 超时，串行避免并发打爆慢服务器） */
+    private void refreshServers() {
+        List<ServerEntry> items;
+        synchronized (serverList) { items = new ArrayList<>(serverList); }
+        if (items.isEmpty()) return;
+        srvStatus.setText("正在查询 " + items.size() + " 个服务器…");
+        pool.submit(() -> {
+            for (ServerEntry s : items) {
+                ServerPing.PingResult r = ServerPing.ping(s.address, 4000);
+                Platform.runLater(() -> updateServerRow(s, r));
+            }
+            Platform.runLater(() -> srvStatus.setText("已更新 " + items.size() + " 个服务器"));
+        });
+    }
+
+    /** 按条目找到行并回填 ping / motd 结果（延迟三档配色：<100ms 绿 / <300ms 黄 / 其余红） */
+    private void updateServerRow(ServerEntry entry, ServerPing.PingResult r) {
+        if (srvCards == null) return;
+        for (Node n : srvCards.getChildren()) {
+            if (n.getProperties().get("srvEntry") != entry) continue;
+            Label ping = (Label) n.getProperties().get("srvPing");
+            Label motd = (Label) n.getProperties().get("srvMotd");
+            if (r.ok()) {
+                ping.setText(r.latencyMs() + "ms");
+                ping.setStyle("-fx-text-fill: " + (r.latencyMs() < 100 ? "#4ade80" : r.latencyMs() < 300 ? "#facc15" : "#f87171") + ";");
+                StringBuilder t = new StringBuilder(r.motd() == null || r.motd().isBlank() ? "（无 Motd）" : r.motd());
+                if (!r.players().isBlank()) t.append("  [").append(r.players()).append("]");
+                if (!r.version().isBlank()) t.append("  (").append(r.version()).append(")");
+                motd.setText(t.toString());
+            } else {
+                ping.setText("离线");
+                ping.setStyle("-fx-text-fill: #f87171;");
+                motd.setText("无法连接：" + r.error());
+            }
+            return;
+        }
     }
 
     /* ==================== 联机（SakuraFrp）页 ==================== */
@@ -8642,6 +11597,8 @@ public final class App extends Application {
         public String launcherVis = "keep";      // keep | hide | exit
         public String processPriority = "normal"; // low | normal | high
         public String windowSize = "default";    // default | 宽x高
+        public int winW = 0;                     // 启动器窗口宽（0=未记录，用默认尺寸）
+        public int winH = 0;                     // 启动器窗口高（边缘拉伸后记录，下次启动恢复）
         public boolean memOptimize = false;
         public String gameArgs = "";
         public String preLaunchCmd = "";
@@ -8653,6 +11610,15 @@ public final class App extends Application {
         public String customSkinFile = "";       // 自定义皮肤 PNG 路径（导入后位于 YHCL/skins/）
         public String customBgFile = "";         // 自定义背景图路径（位于 YHCL/bg/）
         public double customBgDim = 0.35;        // 背景暗色蒙版不透明度 0~0.8
+        public String musicFile = "";            // 背景音乐单曲路径（导入后位于 YHCL/music/）
+        public String musicDir = "";             // 音乐文件夹（优先于单曲，扫描建播放列表）
+        public double musicVolume = 0.5;         // 背景音乐音量 0~1
+        public boolean musicLoop = true;         // 循环播放（列表>1 时为列表循环）
+        public boolean musicAutoPlay = true;     // 启动时自动播放
+        public boolean musicShuffle = false;     // 随机播放
+        public boolean musicPauseOnLaunch = true;// 游戏启动后自动暂停、退出后自动播放
+        public boolean musicPlayOnLaunch = false; // 游戏启动后自动播放、退出后自动暂停
+        public int musicIndex = 0;               // 上次播放的曲目索引
         // 设置页：下载
         public String fileSourceMode = "";       // auto | official_first | mirror_first | official_only | mirror_only（空 = 由 useMirror 折算）
         public String metaSourceMode = "";       // 版本列表源，取值同上
@@ -8660,7 +11626,16 @@ public final class App extends Application {
         public double speedLimitKb = 0;          // 全局下载速度上限 KB/s，0 = 无限制
         public boolean verifySsl = true;         // 正版登录时校验 SSL 证书
         public List<FavEntry> favorites = List.of();  // 收藏（模组/整合包/材质包/光影）
+        public List<ServerEntry> servers = List.of(); // 联机页「我的服务器」
         public Map<String, VerSetting> verSettings;
+        public Map<String, String> verNotes;       // 版本备注：id → 备注文本
+        public String uiLang = "zh";               // 界面语言：zh | en | ja（重启生效）
+    }
+
+    /** 联机页保存的服务器条目（持久化到 config.json 的 servers 字段） */
+    public static final class ServerEntry {
+        public String name = "";
+        public String address = "";
     }
 
     /** 收藏条目：ModSearchResult 快照 + 所属下载模块（kind = mod | modpack | shader | resourcepack） */
@@ -8842,6 +11817,11 @@ public final class App extends Application {
             Config c = mapper.readValue(CONFIG.toFile(), Config.class);
             loading = true;
             try {
+                // 恢复上次窗口大小（边缘拉伸后保存的；旧配置 0 = 用默认）
+                if (mainStage != null && c.winW >= 980 && c.winH >= 660) {
+                    mainStage.setWidth(c.winW);
+                    mainStage.setHeight(c.winH);
+                }
                 if (c.gameDir != null && !c.gameDir.isBlank()) mc.gameDir = Path.of(c.gameDir);
                 mc.javaPath = c.javaPath == null ? "" : c.javaPath;
                 mc.autoJava = c.autoJava;
@@ -8879,6 +11859,13 @@ public final class App extends Application {
                     if (c.favorites != null) for (FavEntry f : c.favorites) if (f != null) favList.add(f);
                 }
 
+                // 联机页「我的服务器」
+                synchronized (serverList) {
+                    serverList.clear();
+                    if (c.servers != null) for (ServerEntry s : c.servers) if (s != null && s.address != null && !s.address.isBlank()) serverList.add(s);
+                }
+                Platform.runLater(this::renderServers);   // UI 已在 start() 中构建，回填服务器行
+
                 // frp 配置
                 String savedKey = c.frpAccessKey == null ? "" : c.frpAccessKey;
                 List<String> savedIds = c.frpTunnelIds == null ? List.of() : c.frpTunnelIds;
@@ -8906,6 +11893,11 @@ public final class App extends Application {
                 // 版本独立设置
                 verSettings.clear();
                 if (c.verSettings != null) verSettings.putAll(c.verSettings);
+                verNotes.clear();
+                if (c.verNotes != null) verNotes.putAll(c.verNotes);
+                // 界面语言：预读已加载过语言包，这里复核并保持一致
+                uiLang = c.uiLang == null || c.uiLang.isBlank() ? "zh" : c.uiLang;
+                I18n.load(uiLang);
 
                 dirField.setText(mc.gameDir.toString());
                 javaField.setText(mc.javaPath);
@@ -8943,6 +11935,15 @@ public final class App extends Application {
                 customSkinFile = c.customSkinFile == null ? "" : c.customSkinFile;
                 customBgFile = c.customBgFile == null ? "" : c.customBgFile;
                 customBgDim = c.customBgDim >= 0 && c.customBgDim <= 0.8 ? c.customBgDim : 0.35;
+                musicFile = c.musicFile == null ? "" : c.musicFile;
+                musicDir = c.musicDir == null ? "" : c.musicDir;
+                musicVolume = c.musicVolume >= 0 && c.musicVolume <= 1 ? c.musicVolume : 0.5;
+                musicLoop = c.musicLoop;
+                musicAutoPlay = c.musicAutoPlay;
+                musicShuffle = c.musicShuffle;
+                musicPauseOnLaunch = c.musicPauseOnLaunch;
+                musicPlayOnLaunch = c.musicPlayOnLaunch;
+                musicIndex = Math.max(0, c.musicIndex);
                 if (winTitleField != null) winTitleField.setText(windowTitle);
                 if (customInfoField != null) customInfoField.setText(customInfo);
                 if (gameArgsField != null) gameArgsField.setText(gameArgs);
@@ -8965,6 +11966,17 @@ public final class App extends Application {
                         : "official".equals(offlineSkin) ? "正版皮肤" : "自定义");
                 refreshTitleText();
                 refreshSkinPreview();
+                if (musicVolSlider != null) musicVolSlider.setValue(Math.round(musicVolume * 100));
+                if (musicLoopCb != null) musicLoopCb.setSelected(musicLoop);
+                if (musicAutoCb != null) musicAutoCb.setSelected(musicAutoPlay);
+                if (musicShuffleCb != null) musicShuffleCb.setSelected(musicShuffle);
+                if (musicPauseGameCb != null) musicPauseGameCb.setSelected(musicPauseOnLaunch);
+                if (musicPlayGameCb != null) musicPlayGameCb.setSelected(musicPlayOnLaunch);
+                refreshMusicRow();
+                if (!musicStarted && musicAutoPlay && (!musicFile.isBlank() || !musicDir.isBlank())) {
+                    musicStarted = true;
+                    Platform.runLater(this::playBgMusic);   // 首次加载自动播放；rebuildUI 重入不打断当前播放
+                }
                 Platform.runLater(this::applyCustomBg);
 
                 if (!accountToken.isBlank()) {
@@ -9020,6 +12032,11 @@ public final class App extends Application {
                     : List.copyOf(frpTunnelList.getItems());
             c.frpcPath = frp.frpcPath() == null ? "" : frp.frpcPath().toString();
             // 设置页：游戏窗口 / 启动行为 / 高级选项
+            // 启动器窗口尺寸：边缘拉伸/关闭时记录，下次启动恢复同样大小
+            if (mainStage != null && !mainStage.isMaximized()) {
+                c.winW = (int) mainStage.getWidth();
+                c.winH = (int) mainStage.getHeight();
+            }
             c.windowTitle = windowTitle;
             c.customInfo = customInfo;
             c.launcherVis = launcherVis;
@@ -9036,8 +12053,20 @@ public final class App extends Application {
             c.customSkinFile = customSkinFile;
             c.customBgFile = customBgFile;
             c.customBgDim = customBgDim;
+            c.musicFile = musicFile;
+            c.musicDir = musicDir;
+            c.musicVolume = musicVolume;
+            c.musicLoop = musicLoop;
+            c.musicAutoPlay = musicAutoPlay;
+            c.musicShuffle = musicShuffle;
+            c.musicPauseOnLaunch = musicPauseOnLaunch;
+            c.musicPlayOnLaunch = musicPlayOnLaunch;
+            c.musicIndex = musicIndex;
             c.verSettings = verSettings;
+            c.verNotes = verNotes;
+            c.uiLang = uiLang;
             synchronized (favList) { c.favorites = new ArrayList<>(favList); }
+            synchronized (serverList) { c.servers = new ArrayList<>(serverList); }
             mapper.writerWithDefaultPrettyPrinter().writeValue(CONFIG.toFile(), c);
         } catch (Exception ex) {
             log("保存配置失败：" + ex.getMessage());

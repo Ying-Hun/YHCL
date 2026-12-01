@@ -96,6 +96,11 @@
 }
 .rail {
 }
+/* 导航选中滑块：由代码定位并滑动（PCL2 顶部导航高亮药丸），按钮自身的选中底色改为透明 */
+.rail-pill {
+  -fx-background-color: rgba(45, 212, 191, 0.22);
+  -fx-background-radius: 14;
+}
 /* mod 列表条目/分组卡：同属玻璃方块，运行时由 glassPanelImage 接管 */
 .mod-cell-card {
 }
@@ -152,6 +157,26 @@
 }
 .ghost-btn:hover { -fx-background-color: rgba(255, 255, 255, 0.9); -fx-border-color: #2dd4bf; }
 
+/* MC 苦力怕加载动画覆盖层：全页暗色半透明遮罩，动画居中（不拦截点击） */
+.mc-loading {
+  -fx-background-color: rgba(8, 14, 18, 0.35);
+}
+
+/* 危险操作按钮（清空/删除用户文件）：红字红框、透明底（与其他按钮一致） */
+.danger-btn {
+  -fx-background-color: transparent;
+  -fx-text-fill: #e5484d;
+  -fx-background-radius: 9.5;
+  -fx-background-insets: 1.5;
+  -fx-border-color: #e5484d;
+  -fx-border-radius: 11;
+  -fx-border-width: 1.5;
+  -fx-cursor: hand;
+  -fx-padding: 8 18;
+  -fx-font-size: 12px;
+}
+.danger-btn:hover { -fx-background-color: rgba(229, 72, 77, 0.15); }
+
 /* ---- 左侧导航 ---- */
 .rail-btn {
   -fx-background-color: transparent;
@@ -164,7 +189,7 @@
 }
 .rail-btn:hover { -fx-background-color: rgba(255, 255, 255, 0.55); -fx-text-fill: #22333b; }
 .rail-btn:selected {
-  -fx-background-color: rgba(45, 212, 191, 0.22);
+  -fx-background-color: transparent;   /* 选中底色改由 .rail-pill 滑块承担 */
   -fx-text-fill: #0b7a72;
   -fx-font-weight: 700;
 }
@@ -262,19 +287,27 @@
 }
 .dark-combo .arrow-button { -fx-background-color: transparent; -fx-padding: 0 10 0 0; }
 .dark-combo .arrow { -fx-background-color: #8b9aa3; }
+/* 下拉弹出层：深底浅字强制高对比（修复弹出列表白底浅字看不清；特异性压过 .custom-bg/.list-cell 等覆盖源） */
 .combo-box-popup .list-view {
-  -fx-background-color: rgba(250, 253, 254, 0.98);
-  -fx-border-color: rgba(255, 255, 255, 0.95);
+  -fx-background-color: #17262e;
   -fx-background-radius: 12;
-  -fx-effect: dropshadow(gaussian, rgba(30, 64, 84, 0.22), 16, 0.2, 0, 6);
+  -fx-border-color: rgba(45, 212, 191, 0.45);
+  -fx-border-width: 1;
+  -fx-effect: dropshadow(gaussian, rgba(0, 0, 0, 0.45), 18, 0.3, 0, 8);
 }
-.combo-box-popup .list-cell {
-  -fx-background-color: transparent;
-  -fx-text-fill: #22333b;
+.combo-box-popup .list-view .list-cell {
+  -fx-background-color: #17262e;
+  -fx-text-fill: #e8f1f5;
   -fx-padding: 10 14;
 }
-.combo-box-popup .list-cell:hover { -fx-background-color: rgba(45, 212, 191, 0.15); }
-.combo-box-popup .list-cell:selected { -fx-background-color: rgba(45, 212, 191, 0.28); -fx-text-fill: #0b7a72; }
+.combo-box-popup .list-view .list-cell:hover {
+  -fx-background-color: #243944;
+  -fx-text-fill: #ffffff;
+}
+.combo-box-popup .list-view .list-cell:selected {
+  -fx-background-color: rgba(45, 212, 191, 0.3);
+  -fx-text-fill: #5eead4;
+}
 
 /* ---- 复选框 ---- */
 .dark-check {
@@ -631,4 +664,23 @@
 /* 固定白字的彩色底徽标（最后写，压过 .custom-bg .label） */
 .custom-bg .logo .label, .custom-bg .ver-ico .label, .custom-bg .accent-btn {
   -fx-text-fill: #ffffff;
+}
+
+/* ---- 开屏动画层（盖住初始化期间的空界面，与 shell 同 margin/圆角） ---- */
+.splash {
+  -fx-background-color: #15242c;
+  -fx-background-radius: 24;
+}
+.splash-title {
+  -fx-text-fill: #eaf4f6;
+  -fx-font-size: 34px;
+  -fx-font-weight: 700;
+}
+.splash-ver {
+  -fx-text-fill: rgba(45, 212, 191, 0.75);
+  -fx-font-size: 13px;
+}
+.splash-hint {
+  -fx-text-fill: rgba(234, 244, 246, 0.38);
+  -fx-font-size: 12px;
 }

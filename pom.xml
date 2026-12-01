@@ -4,7 +4,7 @@
 
     <groupId>com.deepslate</groupId>
     <artifactId>yhcl</artifactId>
-    <version>0.1.6beta</version>
+    <version>0.1.7beta</version>
 
     <properties>
         <maven.compiler.release>21</maven.compiler.release>
@@ -24,11 +24,23 @@
             <artifactId>javafx-graphics</artifactId>
             <version>${javafx.version}</version>
         </dependency>
+        <!-- 背景音乐播放（MediaPlayer；平台 native 由 openjfx 传递依赖携带，shade 自动打入） -->
+        <dependency>
+            <groupId>org.openjfx</groupId>
+            <artifactId>javafx-media</artifactId>
+            <version>${javafx.version}</version>
+        </dependency>
         <!-- JSON 解析 -->
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
             <version>2.17.1</version>
+        </dependency>
+        <!-- SMTC 系统媒体控制桥（COM/WinRT interop；jnidispatch native 由 shade 打入） -->
+        <dependency>
+            <groupId>net.java.dev.jna</groupId>
+            <artifactId>jna</artifactId>
+            <version>5.14.0</version>
         </dependency>
         <!-- Mod 图标 WebP 解码（Modrinth 图标多为 webp；缺了 ImageIO 解码返回 null）。
              必须是普通依赖（不能 system scope）：shade 不打 system scope，exe 里会缺解码器 -->
@@ -42,6 +54,12 @@
             <groupId>org.jetbrains.kotlin</groupId>
             <artifactId>kotlin-stdlib</artifactId>
             <version>2.0.21</version>
+        </dependency>
+        <!-- FLAC 解码（JavaFX Media 不支持 flac：jflac SPI 解码转 WAV 后播放） -->
+        <dependency>
+            <groupId>org.jflac</groupId>
+            <artifactId>jflac-codec</artifactId>
+            <version>1.5.2</version>
         </dependency>
     </dependencies>
 
@@ -72,7 +90,14 @@
                             <transformers>
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
                                     <mainClass>com.deepslate.yhcl.Launcher</mainClass>
+                                    <manifestEntries>
+                                        <!-- 双击 jar 的瞬间由 JVM 原生显示开屏图（类加载前即出现），
+                                             App 在 JavaFX 开屏层接管后调 SplashScreen.close() 无缝切换 -->
+                                        <Splash-Screen-Image>/splash.png</Splash-Screen-Image>
+                                    </manifestEntries>
                                 </transformer>
+                                <!-- 合并依赖的 META-INF/services（jflac 的 JavaSound FLAC SPI 靠它注册） -->
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
                             </transformers>
                             <filters>
                                 <filter>
