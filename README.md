@@ -2,7 +2,7 @@
 
 YHCL 是一个使用 JavaFX 编写的 Minecraft 启动器，界面为深色玻璃（Dark Slate）风格，提供版本管理、资源下载、联机、Mod 管理等一站式功能。
 
-当前版本：**v0.1.9beta**
+当前版本：**v0.1.10beta**
 
 - GitHub：<https://github.com/Ying-Hun/YHCL>
 - Gitee：<https://gitee.com/Ying_Hun/YHCL>

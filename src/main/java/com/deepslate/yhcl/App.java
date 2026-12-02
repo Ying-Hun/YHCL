@@ -82,6 +82,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -430,6 +431,7 @@ public final class App extends Application {
     /* ---- 下载模块：一级容器 + 两个二级子页 ---- */
     private VBox downloadHubPage, modDlPage;
     private StackPane downloadHubContentHolder;   // 下载模块内 Tab 切换的内容容器
+    private Pane detailReturnPage;                // 版本详情页「返回列表」的落点（下载模块 or 版本管理）
     private ToggleButton dlHubTabVers, dlHubTabMods;
     private TextField modDlSearch;
     private ComboBox<String> modDlMcVersion, modDlLoader, modDlSort, modDlTargetVer;
@@ -3221,7 +3223,15 @@ public final class App extends Application {
 
     /** 内置更新日志（新版本在顶部追加；与 Launcher.VERSION 对齐） */
     private static final String CHANGELOG = """
-            v0.1.9beta（当前）
+            v0.1.10beta（当前）
+            · 新增：存档页按版本分组，卡片式下拉展开/收起（全局存档单独一组）
+            · 新增：皮肤 3D 预览支持 Alex 细手臂模型（自动识别 slim 皮肤）
+            · 修复：从版本详情「返回列表」后无法切换下载模块其他 Tab
+            · 修复：下载页「暂无数据」与加载动画叠加显示
+            · 修复：首次打开存档页时卡片玻璃背景缺失
+            · 优化：折叠/展开存档分组后玻璃背景即时重绘
+
+            v0.1.9beta
             · 新增：下载页 Forge 打铁加载动画（版本 / Mod / 整合包 / 光影 / 材质包）
             · 新增：旧版本自动使用 Java 8；本机没有时自动下载并缓存（jre-legacy）
             · 新增：全局搜索支持设置项，回车直达并高亮对应设置卡片
@@ -3513,6 +3523,10 @@ public final class App extends Application {
         applyAdaptiveTextColors();   // 新页面背景上的文字跟随背景配色
         if (page == settingsPage) updateGlMemLabels();
         if (page == terraPage) ensureTerraTool();   // 点开陶瓦模块即开始下载工具
+        if (page == downloadHubPage && downloadHubContentHolder != null
+                && downloadHubContentHolder.getChildren().isEmpty()) {
+            switchDownloadHubTab("versions");   // 子页被单独显示过（节点被移走）时补回默认 Tab
+        }
         if (page == downloadPage) { refreshDownload(); hideBall(); }
         else if (mc.monitor.running()) showBall();   // 离开详情页时若下载仍在进行，重新弹出悬浮球
         syncDlTicker();
@@ -4854,8 +4868,8 @@ public final class App extends Application {
         return dirs;
     }
 
-    /** 存档世界条目：dir=世界目录，name=目录名（即世界名），size=目录总大小（字节），mtime=最后修改时间 */
-    private record WorldInfo(Path dir, String name, long size, long mtime) {}
+    /** 存档世界条目：dir=世界目录，name=目录名（即世界名），size=目录总大小（字节），mtime=最后修改时间，group=所属版本（全局存档为「全局」） */
+    private record WorldInfo(Path dir, String name, long size, long mtime, String group) {}
 
     /** 存档目录集合：当前隔离版本 + 全局 + 各版本目录（与 shotsDirs 同口径，saves 目录） */
     private List<Path> savesDirs() {
@@ -4884,15 +4898,23 @@ public final class App extends Application {
         savesStatus.setText("正在扫描存档…");
         pool.execute(() -> {
             List<WorldInfo> worlds = new ArrayList<>();
+            Path global = mc.gameDir.resolve("saves");
             for (Path root : savesDirs()) {
+                // 归属：全局 saves 目录，或 versions/<版本 id>/saves 的版本 id
+                String group = root.equals(global) ? "全局" :
+                        (root.getParent() != null ? root.getParent().getFileName().toString() : root.toString());
                 File[] fs = root.toFile().listFiles();
                 if (fs == null) continue;
                 for (File w : fs) {
                     if (!w.isDirectory() || !new File(w, "level.dat").isFile()) continue;
-                    worlds.add(new WorldInfo(w.toPath(), w.getName(), dirSize(w.toPath()), w.lastModified()));
+                    worlds.add(new WorldInfo(w.toPath(), w.getName(), dirSize(w.toPath()), w.lastModified(), group));
                 }
             }
-            worlds.sort((a, b) -> Long.compare(b.mtime(), a.mtime()));   // 最近玩过的在前
+            // 按版本分组（全局在最前），组内最近玩过的在前
+            worlds.sort(Comparator
+                    .comparingInt((WorldInfo w) -> w.group().equals("全局") ? 0 : 1)
+                    .thenComparing(WorldInfo::group, String.CASE_INSENSITIVE_ORDER)
+                    .thenComparing((a, b) -> Long.compare(b.mtime(), a.mtime())));
             Platform.runLater(() -> renderSaves(worlds));
         });
     }
@@ -4920,32 +4942,73 @@ public final class App extends Application {
             return;
         }
         java.text.SimpleDateFormat fmt = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm");
-        for (WorldInfo w : worlds) {
-            Label nm = new Label(w.name());
-            nm.getStyleClass().add("bold");
-            Label meta = new Label(fmt.format(new java.util.Date(w.mtime())) + "  ·  " + fmtSize(w.size()));
-            meta.getStyleClass().addAll("muted", "small");
-            Button open = new Button("打开");
-            open.getStyleClass().add("ghost-btn");
-            open.setOnAction(e -> pool.submit(() -> {
-                try {
-                    Desktop.getDesktop().open(w.dir().toFile());
-                } catch (Exception ex) {
-                    Platform.runLater(() -> showToast("打开失败：" + ex.getMessage(), true));
-                }
-            }));
-            Button bak = new Button("备份");
-            bak.getStyleClass().add("ghost-btn");
-            bak.setOnAction(e -> backupWorld(w));
-            Button del = new Button("删除");
-            del.getStyleClass().add("ghost-btn");
-            del.setOnAction(e -> deleteWorld(w));
-            HBox row = new HBox(10, nm, meta, open, bak, del);
-            row.setAlignment(Pos.CENTER_LEFT);
-            HBox.setHgrow(meta, Priority.ALWAYS);
-            savesBox.getChildren().add(row);
+        // 按版本分组：组标题可点击折叠/展开（与 Mod 下载「查看版本详情」同一种下拉交互）
+        Map<String, List<WorldInfo>> grouped = new LinkedHashMap<>();
+        for (WorldInfo w : worlds) grouped.computeIfAbsent(w.group(), k -> new ArrayList<>()).add(w);
+
+        boolean firstGroup = true;
+        for (Map.Entry<String, List<WorldInfo>> en : grouped.entrySet()) {
+            final String g = en.getKey();
+            List<WorldInfo> list = en.getValue();
+            Label arrow = new Label("▾");
+            arrow.getStyleClass().addAll("muted", "small");
+            Label gh = new Label(g.equals("全局") ? "全局存档（未隔离）" : g);
+            gh.getStyleClass().addAll("bold", "accent-text");
+            Label gc = new Label(list.size() + " 个世界");
+            gc.getStyleClass().addAll("muted", "small");
+            HBox head = new HBox(8, arrow, gh, gc);
+            head.setAlignment(Pos.CENTER_LEFT);
+            head.setCursor(Cursor.HAND);
+            Path groupDir = g.equals("全局") ? mc.gameDir.resolve("saves")
+                    : mc.gameDir.resolve("versions").resolve(g).resolve("saves");
+            Tooltip.install(head, new Tooltip(groupDir.toString()));
+            VBox body = new VBox(6);
+            body.setPadding(new Insets(4, 0, 2, 22));
+            for (WorldInfo w : list) {
+                Label nm = new Label(w.name());
+                nm.getStyleClass().add("bold");
+                Label meta = new Label(fmt.format(new java.util.Date(w.mtime())) + "  ·  " + fmtSize(w.size()));
+                meta.getStyleClass().addAll("muted", "small");
+                Button open = new Button("打开");
+                open.getStyleClass().add("ghost-btn");
+                open.setOnAction(e -> pool.submit(() -> {
+                    try {
+                        Desktop.getDesktop().open(w.dir().toFile());
+                    } catch (Exception ex) {
+                        Platform.runLater(() -> showToast("打开失败：" + ex.getMessage(), true));
+                    }
+                }));
+                Button bak = new Button("备份");
+                bak.getStyleClass().add("ghost-btn");
+                bak.setOnAction(e -> backupWorld(w));
+                Button del = new Button("删除");
+                del.getStyleClass().add("ghost-btn");
+                del.setOnAction(e -> deleteWorld(w));
+                HBox row = new HBox(10, nm, meta, open, bak, del);
+                row.setAlignment(Pos.CENTER_LEFT);
+                HBox.setHgrow(meta, Priority.ALWAYS);
+                Tooltip.install(row, new Tooltip(w.dir().toString()));
+                body.getChildren().add(row);
+            }
+
+            head.setOnMouseClicked(e -> {
+                boolean show = !body.isVisible();
+                body.setVisible(show);
+                body.setManaged(show);
+                arrow.setText(show ? "▾" : "▸");
+                requestGlassLive();   // 卡片高度变化后重画玻璃
+            });
+            // 整组套一张玻璃卡片（与 Mod 下载卡片同款背景），标题点击收起/展开
+            VBox groupCard = new VBox(0, head, body);
+            groupCard.getStyleClass().add("card");
+            groupCard.setPadding(new Insets(14, 18, 14, 18));
+            if (!firstGroup) VBox.setMargin(groupCard, new Insets(8, 0, 0, 0));
+            firstGroup = false;
+            savesBox.getChildren().add(groupCard);
         }
-        savesStatus.setText("共 " + worlds.size() + " 个世界  ·  备份保存到各世界同级的 yhcl-backups 文件夹");
+        savesStatus.setText("共 " + worlds.size() + " 个世界  ·  " + grouped.size()
+                + " 个版本目录  ·  点击版本标题可收起/展开 ·  备份保存在各世界同级的 yhcl-backups 文件夹");
+        requestGlassLive();   // 新卡片等布局完成后再补画玻璃（直接同步画会因尺寸未定而漏掉）
     }
 
     /** 把世界目录打包成 zip 到同级 yhcl-backups/（文件名带时间戳，后台执行） */
@@ -9285,6 +9348,7 @@ public final class App extends Application {
             g.strokeLine(0, p, size, p);
         }
         renderSkinPreviews();
+        if (skin3dCanvas != null && skin3dCanvas.isVisible()) renderSkin3d();   // 换模板后模型（粗细臂）同步刷新
     }
 
     private void renderSkinPreviews() {
@@ -9365,8 +9429,17 @@ public final class App extends Application {
     private record SkinProj(Image tex, double x0, double y0, double x1, double y1,
                             double x2, double y2, double z) { }
 
-    /** 标准 64×64 皮肤拼成的角色：头（含帽子层）、身体、双臂、双腿 */
-    private static List<SkinBox> skin3dBoxes() {
+    /**
+     * 当前皮肤是否为 Alex 细手臂模型：选的是 Alex 皮肤，或贴图里手臂外侧列透明
+     * （标准判定：宽臂皮肤 54,20 / 46,52 处有像素，细臂皮肤该处透明）
+     */
+    private boolean skinSlimModel() {
+        if ("alex".equals(offlineSkin) && (customSkinFile == null || customSkinFile.isBlank())) return true;
+        return ((skinPixels[20 * 64 + 54] >>> 24) == 0) || ((skinPixels[52 * 64 + 46] >>> 24) == 0);
+    }
+
+    /** 标准 64×64 皮肤拼成的角色：头（含帽子层）、身体、双臂、双腿；细手臂时双臂宽度 3 */
+    private List<SkinBox> skin3dBoxes() {
         List<SkinBox> list = new ArrayList<>();
         list.add(new SkinBox(0, 28, 0, 8, 8, 8, 8, 8, 8,
                 new int[]{8, 0, 16, 0, 0, 8, 8, 8, 16, 8, 24, 8}));
@@ -9374,10 +9447,18 @@ public final class App extends Application {
                 new int[]{40, 0, 48, 0, 32, 8, 40, 8, 48, 8, 56, 8}));   // 帽子/第二层
         list.add(new SkinBox(0, 18, 0, 8, 12, 4, 8, 12, 4,
                 new int[]{20, 16, 28, 16, 16, 20, 20, 20, 28, 20, 32, 20}));
-        list.add(new SkinBox(-6, 18, 0, 4, 12, 4, 4, 12, 4,
-                new int[]{44, 16, 48, 16, 40, 20, 44, 20, 48, 20, 52, 20}));
-        list.add(new SkinBox(6, 18, 0, 4, 12, 4, 4, 12, 4,
-                new int[]{36, 48, 40, 48, 32, 52, 36, 52, 40, 52, 44, 52}));
+        if (skinSlimModel()) {
+            // Alex 细臂：臂宽 3，贴图区 14×16（右臂 40,16 起；左臂 32,48 起）
+            list.add(new SkinBox(-5.5, 18, 0, 3, 12, 4, 3, 12, 4,
+                    new int[]{44, 16, 47, 16, 40, 20, 44, 20, 47, 20, 51, 20}));
+            list.add(new SkinBox(5.5, 18, 0, 3, 12, 4, 3, 12, 4,
+                    new int[]{36, 48, 39, 48, 32, 52, 36, 52, 39, 52, 43, 52}));
+        } else {
+            list.add(new SkinBox(-6, 18, 0, 4, 12, 4, 4, 12, 4,
+                    new int[]{44, 16, 48, 16, 40, 20, 44, 20, 48, 20, 52, 20}));
+            list.add(new SkinBox(6, 18, 0, 4, 12, 4, 4, 12, 4,
+                    new int[]{36, 48, 40, 48, 32, 52, 36, 52, 40, 52, 44, 52}));
+        }
         list.add(new SkinBox(-2, 6, 0, 4, 12, 4, 4, 12, 4,
                 new int[]{4, 16, 8, 16, 0, 20, 4, 20, 8, 20, 12, 20}));
         list.add(new SkinBox(2, 6, 0, 4, 12, 4, 4, 12, 4,
@@ -10451,10 +10532,10 @@ public final class App extends Application {
         }
         mcLoading.setVisible(visible);
         mcLoading.setManaged(visible);
-        // 动画显示期间隐藏版本列表自带的「暂无数据」占位，避免和「正在获取…」叠在一起
-        if (manifestList != null) {
-            if (visible) manifestList.setPlaceholder(null);
-            else if (manifestList.getPlaceholder() == null) manifestList.setPlaceholder(new Label("暂无数据"));
+        // 「暂无数据」只在列表确实为空且没有加载动画时显示（加载开始时由 onLoadManifest 摘掉）
+        if (manifestList != null && !visible && manifestList.getPlaceholder() == null
+                && manifestList.getItems().isEmpty()) {
+            manifestList.setPlaceholder(new Label("暂无数据"));
         }
         if (visible) mcLoading.toFront();   // 确保浮在页面卡片之上，不被半透明卡片盖住
         if (visible && mcLoadingBox != null && pageHolder != null && pageHolder.getScene() != null) {
@@ -10501,6 +10582,7 @@ public final class App extends Application {
     private void onLoadManifest() {
         manifestBtn.setDisable(true);
         manifestInfo.setText(I18n.t("正在获取版本列表…"));
+        if (manifestList != null) manifestList.setPlaceholder(null);   // 加载期间不显示「暂无数据」
         showMcLoading(true, versionsPage, manifestList);
         pool.submit(() -> {
             try {
@@ -10513,6 +10595,9 @@ public final class App extends Application {
                     manifestInfo.setText("共 " + list.size() + " 个版本 · "
                             + releases + " 正式 · " + snapshots + " 快照");
                     filterManifest();
+                    // 返回空清单（源异常）才补回「暂无数据」
+                    if (manifestList != null && manifestList.getItems().isEmpty())
+                        manifestList.setPlaceholder(new Label("暂无数据"));
                     log("版本列表已更新，共 " + list.size() + " 个版本。");
                 });
             } catch (Exception ex) {
@@ -10547,7 +10632,16 @@ public final class App extends Application {
     private VBox buildDetail() {
         detailBack = new Button("← 返回列表");
         detailBack.getStyleClass().add("ghost-btn");
-        detailBack.setOnAction(e -> showPage(versionsPage, "版本管理"));
+        detailBack.setOnAction(e -> {
+            Pane back = detailReturnPage;
+            detailReturnPage = null;
+            if (back == downloadHubPage && downloadHubContentHolder != null) {
+                switchDownloadHubTab("versions");   // 回到下载模块的「版本下载」Tab，保留可切换的 Tab 栏
+                showPage(downloadHubPage, "下载 / 版本下载");
+            } else {
+                showPage(versionsPage, "版本管理");
+            }
+        });
         detailTitle = new Label("版本详情");
         detailTitle.getStyleClass().add("h2");
         HBox head = new HBox(12, detailBack, detailTitle);
@@ -10630,6 +10724,7 @@ public final class App extends Application {
     /** 进入详情页：自动获取版本信息；加载器列表按需（选中时才拉取） */
     private void openDetail(VersionEntry v) {
         detailVersion = v;
+        detailReturnPage = currentPage;   // 从下载模块进来就回下载模块，从版本管理进来就回版本管理
         detailTitle.setText(I18n.t("版本详情") + " · " + v.id);
         detailType.setText(I18n.t("类型：") + switch (v.type) {
             case "release" -> I18n.t("正式版");
