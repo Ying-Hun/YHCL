@@ -35,6 +35,7 @@ out/
 
 ### 运行时配置与日志（可能含账号/令牌，不入库） ###
 config.json
+java.cache
 *.log
 
 ### Python 字节码 ###

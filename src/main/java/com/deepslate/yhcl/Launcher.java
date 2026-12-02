@@ -10,7 +10,7 @@ import java.time.format.DateTimeFormatter;
 
 public final class Launcher {
     /** 启动器版本号（全项目唯一来源，改版本只改这里，并与 pom.xml 的 <version> 保持一致） */
-    public static final String VERSION = "0.1.8beta";
+    public static final String VERSION = "0.1.9beta";
 
     private static final DateTimeFormatter DIAG_TIME = DateTimeFormatter.ofPattern("HH:mm:ss.SSS");
     private static PrintStream diagStream;

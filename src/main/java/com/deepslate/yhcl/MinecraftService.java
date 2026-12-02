@@ -1960,6 +1960,10 @@ public final class MinecraftService {
 
         int needJava = root.path("javaVersion").path("majorVersion").asInt(0);
         int maxJava = launchWrapperEra ? 8 : Integer.MAX_VALUE;
+        // Java 8 时代的版本（json 未标 javaVersion 的老版本按 8 处理）在 Java 17/21 上会因
+        // Forge/ModLauncher 与 log4j 不兼容直接崩，必须锁死在 Java 8
+        if (needJava <= 0) needJava = 8;
+        if (needJava <= 8) maxJava = Math.min(maxJava, 8);
         String java;
         if (o != null && o.javaPath != null && !o.javaPath.isBlank()) {
             Path jp = Path.of(o.javaPath);
@@ -2050,12 +2054,27 @@ public final class MinecraftService {
                 } catch (Exception ignored) { }
             }
         }
-        // 同一个库在 json 里被重复声明（整合包把加载器/原版 json 合并成自包含时常见）：
-        // classpath 里同一 jar 出现两次，BootstrapLauncher 给模块建 UnionFileSystem 时
-        // 同路径元数据合并会报 IllegalStateException: Duplicate key 直接崩。
-        // 按目标文件去重（Windows 路径大小写不敏感），保留先声明的条目。
+        // 同一个库在 json 里被重复声明（Forge 版本 json 会把原版旧版库和 Forge 覆盖版一起列出，
+        // 例如 log4j-core 2.8.1 与 2.15.0）：两个版本的 jar 都在 classpath 上时，旧版排在前面
+        // 会抢先加载，Forge 调用新版才有的方法就 NoSuchMethodError（1.16.5 Forge 启动即崩）。
+        // 与官方启动器一致：按 group:artifact[:classifier] 去重，后声明的覆盖先声明的。
         Map<String, Lib> uniq = new LinkedHashMap<>();
-        for (Lib l : out) uniq.putIfAbsent(l.dest().toString().toLowerCase(Locale.ROOT), l);
+        for (Lib l : out) {
+            String name = l.raw().path("name").asText("");
+            String key;
+            if (!name.isBlank()) {
+                String[] p = name.split(":");
+                String classifier = p.length > 3 ? p[3] : "";
+                key = p.length >= 2
+                        ? p[0] + ":" + p[1] + (classifier.isEmpty() ? "" : ":" + classifier)
+                        : name;
+                uniq.remove(key);   // 移到末尾，保证覆盖版排在最后
+            } else {
+                // 没有 maven 坐标的条目按目标文件去重（Windows 路径大小写不敏感）
+                key = "path:" + l.dest().toString().toLowerCase(Locale.ROOT);
+            }
+            uniq.putIfAbsent(key, l);
+        }
         out = new ArrayList<>(uniq.values());
         // OptiFine 作为库加载时 jar 里内嵌了过时的 FML 桩类（如 RegistryDelegate），
         // 排在 Forge 前会抢先加载桩类，报 NoSuchMethodError: ...getResourceName()；
@@ -2842,6 +2861,87 @@ public final class MinecraftService {
     }
 
     /**
+     * 本机没有 Java 8 时，自动下载 Mojang 官方 jre-legacy 到 gameDir/cache/runtime/jdk8。
+     * 旧版本（1.16.x 及更早）在 Java 17/21 上会因 Forge/ModLauncher 与 log4j 不兼容直接崩溃，
+     * 所以必须提供真正可用的 Java 8。优先走 BMCLAPI 镜像（国内快），失败再回官方源。
+     */
+    private String downloadJava8(Consumer<String> log) {
+        Path target = gameDir.resolve("cache").resolve("runtime").resolve("jdk8");
+        Path exe = target.resolve("bin").resolve("java.exe");
+        if (Files.isRegularFile(exe)) {
+            JavaLocator.JavaInfo mi = JavaLocator.info(exe);
+            if (mi != null && mi.major == 8) return exe.toString();
+        }
+        log.accept("本机没有 Java 8，正在自动下载 Mojang 官方 Java 8 运行时（仅首次，约 40MB）…");
+        String[] bases = {"https://bmclapi2.bangbang93.com", "https://launchermeta.mojang.com"};
+        JsonNode all = null;
+        String usedBase = null;
+        for (String base : bases) {
+            try {
+                String u = base + "/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
+                JsonNode n = MAPPER.readTree(fetchBytes(u));
+                if (n != null && n.has("windows-x64")) { all = n; usedBase = base; break; }
+            } catch (Exception ignored) { }
+        }
+        if (all == null) {
+            log.accept("下载 Java 8 失败：无法获取运行时清单，请手动安装 Java 8 后在设置页重新扫描。");
+            return null;
+        }
+        JsonNode arr = all.path("windows-x64").path("jre-legacy");
+        if (!arr.isArray() || arr.isEmpty()) {
+            log.accept("下载 Java 8 失败：运行时清单中没有 jre-legacy。");
+            return null;
+        }
+        String manifestUrl = arr.get(0).path("manifest").path("url").asText("");
+        if (manifestUrl.isBlank()) return null;
+        JsonNode files;
+        try {
+            files = MAPPER.readTree(fetchBytes(manifestUrl)).path("files");
+        } catch (Exception e) {
+            log.accept("下载 Java 8 失败：" + e.getMessage());
+            return null;
+        }
+        int ok = 0, fail = 0;
+        Iterator<String> it = files.fieldNames();
+        while (it.hasNext()) {
+            String name = it.next();
+            JsonNode f = files.get(name);
+            if (!"file".equals(f.path("type").asText())) continue;
+            JsonNode raw = f.path("downloads").path("raw");
+            String url = raw.path("url").asText("");
+            if (url.isBlank()) continue;
+            // BMCLAPI 不代理 mojang 的对象存储时仍保留官方地址，代理时改写主机
+            if (!usedBase.contains("mojang.com") && url.startsWith("https://launcher.mojang.com"))
+                url = usedBase + url.substring("https://launcher.mojang.com".length());
+            Path dest = target.resolve(name.replace('/', File.separatorChar));
+            try {
+                Files.createDirectories(dest.getParent());
+                downloadFile(url, dest, raw.path("sha1").asText(""), 120);
+                ok++;
+            } catch (Exception ex) {
+                fail++;
+            }
+        }
+        if (Files.isRegularFile(exe)) {
+            log.accept("Java 8 已下载完成（" + ok + " 个文件）：" + target);
+            return exe.toString();
+        }
+        log.accept("Java 8 下载不完整（成功 " + ok + "，失败 " + fail + "），请手动安装 Java 8 后重试。");
+        return null;
+    }
+
+    /** 读取一个小体积远程文件（JSON 清单等） */
+    private static byte[] fetchBytes(String url) throws Exception {
+        HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+                .timeout(Duration.ofSeconds(30))
+                .header("User-Agent", "YHCL/" + Launcher.VERSION)
+                .build();
+        try (InputStream in = HTTP.send(req, HttpResponse.BodyHandlers.ofInputStream()).body()) {
+            return in.readAllBytes();
+        }
+    }
+
+    /**
      * 安装器对 Java 的要求比游戏本体宽松：例如需要 Java 25 才能运行的版本，
      * 其 Forge 安装器在 Java 21 下也能正常完成安装（实测 26.1.2-64.1.5）。
      * 因此找不到游戏要求的 Java 时，退回本机较高版本的 Java 来跑安装器。
@@ -2899,6 +2999,11 @@ public final class MinecraftService {
             // 本机没有合适版本：只复用启动器目录下已有的托管运行时（用户此前放入的），不自动下载
             String managed = useManagedJava(requiredMajor, maxMajor, log);
             if (managed != null) return managed;
+            // 需要 Java 8 却一个都没有：自动下载 Mojang 官方 jre-legacy
+            if (requiredMajor <= 8) {
+                String dl = downloadJava8(log);
+                if (dl != null) return dl;
+            }
 
             final int need = requiredMajor;
             // 区分「版本不够」和「版本够但都是裁剪版运行时」两种情况
@@ -2998,7 +3103,10 @@ public final class MinecraftService {
             } catch (RuntimeException ignored) { }
         }
 
-        // 3) 自动选择（与 JavaLocator.pick 相同）
+        // 3) 启动器托管的运行时（gameDir/cache/runtime/*，含自动下载的 Java 8）
+        if (useManagedJava(need, max, s -> { }) != null) return new JavaCheck(true, need, max, "");
+
+        // 4) 自动选择（与 JavaLocator.pick 相同）
         if (JavaLocator.pick(need, max) != null) return new JavaCheck(true, need, max, "");
 
         List<JavaLocator.JavaInfo> all = JavaLocator.scan();
@@ -3065,9 +3173,16 @@ public final class MinecraftService {
 
         // 4) Java：复用启动拦截的同一口径（版本定义读不到时该方法返回 ok，由第 1 项负责报）
         JavaCheck jc = checkJavaForLaunch(id, presetJavaPath);
-        out.add(jc.ok()
-                ? new Preflight("Java 环境", "ok", "满足该版本要求")
-                : new Preflight("Java 环境", "fail", jc.message().replace('\n', ' ')));
+        if (jc.ok()) {
+            out.add(new Preflight("Java 环境", "ok", "满足该版本要求"));
+        } else if (autoJava && (presetJavaPath == null || presetJavaPath.isBlank())
+                && jc.requiredMajor() <= 8) {
+            // 旧版本缺 Java 8：启动时会自动下载，不算致命项，避免误弹「强行启动」确认框
+            out.add(new Preflight("Java 环境", "warn",
+                    "本机没有 Java 8，启动时将自动下载 Mojang 官方运行时（仅首次，约 40MB）"));
+        } else {
+            out.add(new Preflight("Java 环境", "fail", jc.message().replace('\n', ' ')));
+        }
 
         // 5) 磁盘空间（游戏目录所在卷）
         try {

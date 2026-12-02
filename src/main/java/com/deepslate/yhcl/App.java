@@ -148,6 +148,9 @@ public final class App extends Application {
     private int maxMemMB = 16384; // 可调上限 = 本机物理内存（向下取整到 256 的倍数）
     private ComboBox<String> installedVerBox;
     private CheckBox autoJavaBox;
+    /** 设置页滚动容器（全局搜索定位设置项时滚动用） */
+    private ScrollPane settingsScroll;
+
     /* ---- 设置页「下载」区块（PCL2 风格：下载源 / 线程数 / 速度限制 / 目标文件夹 / SSL） ---- */
     private ComboBox<String> fileSrcBox, metaSrcBox;
     private Slider threadSlider, speedSlider;
@@ -210,13 +213,18 @@ public final class App extends Application {
     private boolean trayMenuFocusedOnce;     // 菜单拿到过焦点后才允许「失焦即收起」，避免刚弹出就被主窗抢焦点收起
     private boolean exitAfterDownload;       // 关闭窗口时有下载在跑：下载完成后自动退出
     private String lastDownloadTitle = "";   // 通知里显示的下载任务名
+    private boolean quietDownloadNotice;     // 启动游戏触发的下载：结束时不弹托盘通知
     /* ---- 全局搜索（Ctrl+K） ---- */
     private StackPane gsLayer;
     private TextField gsField;
     private ListView<SearchHit> gsList;
     private boolean searchKeysInstalled;     // Ctrl+K / Esc / Enter 的 Scene 过滤器只注册一次
-    /** 搜索结果条目：label 显示、hint 分类、action 跳转 */
-    private record SearchHit(String label, String hint, Runnable action) { }
+    /** 搜索结果条目：label 显示、hint 分类、action 跳转、keywords 额外可搜词（简介/作者等） */
+    private record SearchHit(String label, String hint, Runnable action, String keywords) {
+        SearchHit(String label, String hint, Runnable action) { this(label, hint, action, ""); }
+    }
+    /** 全局搜索的卡片索引：下载列表 / 版本清单 / 截图 / 收藏，数据刷新时同步重建 */
+    private final Map<String, List<SearchHit>> cardHitsByKind = new LinkedHashMap<>();
     private Label toast;
     private PauseTransition toastHide;
     private List<VersionEntry> manifestCache = List.of();
@@ -454,6 +462,7 @@ public final class App extends Application {
     private int modDlCurPage = 1;        // 当前页码（1 起）
     private long modDlTotal;             // 搜索命中总数（分页用）
     private long modDlSeq;               // 搜索请求序号（丢弃过期响应）
+    private boolean modDlLoaded;         // 首次加载完成后再切页不重放加载动画
     private static final int MOD_PAGE_SIZE = 30;   // 每页条数（与旧版单次加载条数一致）
     private Label modDlTargetTip;
     private Button modDlBrowseBtn;
@@ -3212,7 +3221,17 @@ public final class App extends Application {
 
     /** 内置更新日志（新版本在顶部追加；与 Launcher.VERSION 对齐） */
     private static final String CHANGELOG = """
-            v0.1.8beta（当前）
+            v0.1.9beta（当前）
+            · 新增：下载页 Forge 打铁加载动画（版本 / Mod / 整合包 / 光影 / 材质包）
+            · 新增：旧版本自动使用 Java 8；本机没有时自动下载并缓存（jre-legacy）
+            · 新增：全局搜索支持设置项，回车直达并高亮对应设置卡片
+            · 修复：1.16.5 Forge 因 classpath 上 log4j 版本重复而在 Java 17 下崩溃
+            · 修复：启动游戏被资源补全误报为「缺 Java」而拦下
+            · 修复：切页后加载动画残留 / 不消失
+            · 优化：下载模块首次加载后才重放动画，切页自动刷新改为静默
+            · 优化：托盘「下载完成」通知不再出现在启动游戏的资源下载上
+
+            v0.1.8beta
             · 新增：实例导出整合包（版本行 ⇪，打包 mods / config / options / servers.dat）
             · 新增：模组体检（缺失依赖、重复 ID、加载器不匹配、无法识别的 jar）
             · 新增：全局搜索 Ctrl+K（页面 / 已安装版本 / 常用功能快捷跳转）
@@ -3433,7 +3452,24 @@ public final class App extends Application {
     private VBox buildCenter() {
         crumb = new Label("首页");
         crumb.getStyleClass().addAll("muted", "small");
-        HBox header = new HBox(crumb);
+
+        // 顶部搜索框：点击或直接输入即打开全局搜索（与 Ctrl+K 同一套面板）
+        TextField topSearch = new TextField();
+        topSearch.setPromptText("搜索页面、版本、功能…  Ctrl+K");
+        topSearch.getStyleClass().add("top-search");
+        topSearch.setPrefWidth(260);
+        topSearch.setMinWidth(160);
+        topSearch.setMaxWidth(320);
+        topSearch.setOnMouseClicked(e -> openSearch(""));
+        topSearch.textProperty().addListener((o, a, b) -> {
+            if (b == null || b.isEmpty()) return;
+            topSearch.clear();   // 输入的字符转交给全局搜索面板，避免顶栏残留
+            openSearch(b);
+        });
+        Region spacer = new Region();
+        HBox.setHgrow(spacer, Priority.ALWAYS);
+
+        HBox header = new HBox(10, crumb, spacer, topSearch);
         header.setAlignment(Pos.CENTER_LEFT);
         header.setPadding(new Insets(2, 6, 0, 6));
 
@@ -3480,6 +3516,7 @@ public final class App extends Application {
         if (page == downloadPage) { refreshDownload(); hideBall(); }
         else if (mc.monitor.running()) showBall();   // 离开详情页时若下载仍在进行，重新弹出悬浮球
         syncDlTicker();
+        syncMcLoading();   // 切页：只在发起加载的页面显示动画，其余页面暂停并隐藏
         // frp 页面打开时启动状态刷新，离开就停
         if (frpTicker != null) {
             if (page == frpPage) {
@@ -3634,7 +3671,7 @@ public final class App extends Application {
         if (rootPane == null) return;
         if (gsLayer != null && rootPane.getChildren().contains(gsLayer)) return;
         gsField = new TextField();
-        gsField.setPromptText("搜索页面、版本或功能…（Enter 打开，Esc 关闭）");
+        gsField.setPromptText("搜索页面、版本、Mod、整合包、光影、材质包、截图或功能…（Enter 打开，Esc 关闭）");
         gsField.getStyleClass().add("dark-box");
         gsField.setMinWidth(0);   // 输入框默认最小宽度会超过面板宽度，必须归零
         gsList = new ListView<>();
@@ -3687,6 +3724,18 @@ public final class App extends Application {
         gsField.requestFocus();
     }
 
+    /** 直接打开全局搜索面板（可带初始关键词）：供顶部搜索框复用 */
+    private void openSearch(String preset) {
+        if (gsLayer == null || gsField == null) return;
+        gsLayer.setVisible(true);
+        gsLayer.setManaged(true);
+        String q = preset == null ? "" : preset;
+        gsField.setText(q);
+        updateSearch(q);
+        gsField.requestFocus();
+        gsField.positionCaret(q.length());
+    }
+
     private void hideSearch() {
         if (gsLayer == null) return;
         gsLayer.setVisible(false);
@@ -3706,7 +3755,8 @@ public final class App extends Application {
         List<SearchHit> hits = new ArrayList<>();
         for (SearchHit h : buildSearchHits()) {
             if (s.isEmpty() || h.label().toLowerCase(Locale.ROOT).contains(s)
-                    || h.hint().toLowerCase(Locale.ROOT).contains(s)) hits.add(h);
+                    || h.hint().toLowerCase(Locale.ROOT).contains(s)
+                    || h.keywords().toLowerCase(Locale.ROOT).contains(s)) hits.add(h);
             if (hits.size() >= 60) break;
         }
         gsList.getItems().setAll(hits);
@@ -3748,6 +3798,8 @@ public final class App extends Application {
                 showToast("已选择版本：" + id, false);
             }));
         }
+        // 各页面当前卡片：下载列表 / 版本清单 / 截图 / 收藏（数据刷新时更新索引）
+        for (List<SearchHit> list : cardHitsByKind.values()) hits.addAll(list);
         return hits;
     }
 
@@ -3853,6 +3905,12 @@ public final class App extends Application {
         rootPane = root;
         hardenComboPopups(root);
         installPressAnim(root);
+        // 重建 UI 后旧的动画节点随旧 pageHolder 一起废弃
+        mcLoading = null;
+        mcLoadingBox = null;
+        forge = null;
+        loadingBusy.clear();
+        loadingAnchors.clear();
         // 语言切换不重播开屏动画（splashLayer 保持已结束状态，不加入新 root）
 
         Rectangle tintClip = new Rectangle();
@@ -4440,7 +4498,8 @@ public final class App extends Application {
         boolean autoClose = exitAfterDownload
                 && mc.monitor.phase() == MinecraftService.Phase.DONE;
         exitAfterDownload = false;
-        if (trayIcon != null) {
+        // 启动游戏也会走下载监控（补文件/下 Java），但那不是用户主动下载的任务，不弹「下载完成」
+        if (trayIcon != null && !quietDownloadNotice) {
             try {
                 String msg = lastDownloadTitle.isBlank() ? "下载任务已结束" : lastDownloadTitle;
                 if (autoClose) msg += "；启动器即将自动关闭";
@@ -4448,6 +4507,7 @@ public final class App extends Application {
                         java.awt.TrayIcon.MessageType.INFO);
             } catch (Exception ignored) { }
         }
+        quietDownloadNotice = false;
         if (autoClose) {
             PauseTransition close = new PauseTransition(Duration.millis(2500));
             close.setOnFinished(e -> shutdownLauncher());
@@ -4978,6 +5038,15 @@ public final class App extends Application {
                 : dirs.size() == 1 ? "截图目录：" + dirs.get(0)
                 : "截图目录：" + dirs.get(0) + " 等 " + dirs.size() + " 个";
         shotsStatus.setText(where + "  ·  共 " + files.size() + " 张截图  ·  点击缩略图查看大图");
+        // 全局搜索索引：每张截图卡片按文件名可搜，回车直接打开大图
+        List<SearchHit> shotHits = new ArrayList<>();
+        for (Path p : files) {
+            shotHits.add(new SearchHit(p.getFileName().toString(), "截图", () -> {
+                showPage(shotsPage, "截图");
+                Platform.runLater(() -> openShotViewer(p));
+            }));
+        }
+        cardHitsByKind.put("shots", shotHits);
     }
 
     /** 单张截图缩略图卡片 */
@@ -5770,6 +5839,7 @@ public final class App extends Application {
             animateIn(favPage);
             setCrumb("下载 / 收藏");
             refreshFavPage();
+            syncMcLoading();
             return;
         }
         if (!"mods".equals(which) && !"versions".equals(which)) { switchDownloadHubPack(which); return; }
@@ -5777,6 +5847,7 @@ public final class App extends Application {
             downloadHubContentHolder.getChildren().setAll(modDlPage);
             animateIn(modDlPage);
             setCrumb("下载 / Mod 下载");
+            syncMcLoading();
             ensureMcVersionChoices();   // 版本清单未获取完则继续获取（不打断），完成前下拉显示「正在加载」
             // 点击「Mod 下载」自动获取 Mod 信息并按热度（下载量）排序
             Platform.runLater(() -> {
@@ -5790,6 +5861,7 @@ public final class App extends Application {
             downloadHubContentHolder.getChildren().setAll(versionsPage);
             animateIn(versionsPage);
             setCrumb("下载 / 版本下载");
+            syncMcLoading();
             Platform.runLater(() -> {
                 if (manifestCache.isEmpty()) onLoadManifest();   // 点开版本下载自动拉取版本清单
             });
@@ -6428,6 +6500,7 @@ public final class App extends Application {
         HBox pageBar, filterRow;
         ScrollPane scroll;
         List<Node> targetNodes = List.of();   // 「下载到」控件组（进二级页时临时搬走）
+        boolean loaded;                       // 首次加载完成后再切页不在已有内容上重放动画
         int curPage = 1;
         long total, seq;
         boolean verQuiet;
@@ -6453,6 +6526,7 @@ public final class App extends Application {
         downloadHubContentHolder.getChildren().setAll(st.page);
         animateIn(st.page);
         setCrumb("下载 / " + st.label + "下载");
+        syncMcLoading();   // 切子页：上一子页的加载动画隐藏，当前子页的在等任务继续显示
         ensureMcVersionChoices();
         applyMcVerChoices(mcVerIds);
         Platform.runLater(() -> loadPackPage(st));   // 点开子模块就自动检索（与 Mod 下载页一致）
@@ -6594,10 +6668,16 @@ public final class App extends Application {
         long seq = ++st.seq;
         st.status.setText("正在加载第 " + st.curPage + " 页…");
         st.status.setStyle("-fx-text-fill: #9eb4be;");
+        // 已有内容时（切回本页触发的自动刷新）不再重放动画，只静默刷新
+        final boolean showAnim = !st.loaded;
+        // 以整个列表滚动区为锚点：结果卡片为空时 st.cards 只有一行占位文字，会把动画顶到页面上方
+        if (showAnim) showMcLoading(true, st.page, st.scroll);
         int offset = (st.curPage - 1) * MOD_PAGE_SIZE;
         mc.searchPacksPage(q, mcVer, st.kind, index, offset, MOD_PAGE_SIZE)
                 .whenComplete((page, ex) -> Platform.runLater(() -> {
-            if (seq != st.seq) return;   // 已发起新搜索/翻页，丢弃过期响应
+            if (seq != st.seq) return;    // 已发起新搜索/翻页，丢弃过期响应（动画交给最新请求收）
+            if (showAnim) showMcLoading(false, st.page);   // 数据已返回：先收动画，再铺内容
+            st.loaded = true;
             if (ex != null) {
                 st.status.setText("搜索失败：" + (ex.getCause() == null ? ex.getMessage() : ex.getCause().getMessage()));
                 st.status.setStyle("-fx-text-fill: #ff8a7a;");
@@ -6747,7 +6827,9 @@ public final class App extends Application {
                 item.projectId().isBlank() && !item.cfProjectId().isBlank()
                         ? mc.listCfModVersions(item.cfProjectId())
                         : mc.listModVersions(item.projectId());
+        showMcLoading(true, st.page, st.scroll);
         verReq.whenComplete((versions, ex) -> Platform.runLater(() -> {
+            showMcLoading(false, st.page);   // 数据已返回：先收动画，再铺内容
             if (ex != null) {
                 verStatus.setText("版本列表加载失败：" + (ex.getCause() == null ? ex.getMessage() : ex.getCause().getMessage()));
                 verStatus.setStyle("-fx-text-fill: #ff8a7a;");
@@ -7071,10 +7153,14 @@ public final class App extends Application {
         long seq = ++modDlSeq;
         modDlStatus.setText("正在加载第 " + modDlCurPage + " 页…");
         modDlStatus.setStyle("-fx-text-fill: #9eb4be;");
+        final boolean showAnim = !modDlLoaded;   // 已有内容时静默刷新，不再重放动画
+        if (showAnim) showMcLoading(true, modDlPage, modDlScroll);
         int offset = (modDlCurPage - 1) * MOD_PAGE_SIZE;
         mc.searchModsPage(q, mcVer, loader, modDlCategory == null ? "" : modDlCategory, index, offset, MOD_PAGE_SIZE)
                 .whenComplete((page, ex) -> Platform.runLater(() -> {
-            if (seq != modDlSeq) return;   // 已发起新搜索/翻页，丢弃过期响应
+            if (seq != modDlSeq) return;    // 已发起新搜索/翻页，丢弃过期响应（动画交给最新请求收）
+            if (showAnim) showMcLoading(false, modDlPage);   // 数据已返回：先收动画，再铺内容
+            modDlLoaded = true;
             if (ex != null) {
                 modDlStatus.setText("搜索失败：" + ex.getCause().getMessage());
                 modDlStatus.setStyle("-fx-text-fill: #ff8a7a;");
@@ -7219,22 +7305,30 @@ public final class App extends Application {
                 item.projectId().isBlank() && !item.cfProjectId().isBlank()
                         ? mc.listCfModVersions(item.cfProjectId())
                         : mc.listModVersions(item.projectId());
+        showMcLoading(true, modDlPage, modDlScroll);
         verReq.whenComplete((versions, ex) -> {
             if (ex != null) {
                 Platform.runLater(() -> {
+                    showMcLoading(false, modDlPage);
                     verStatus.setText("版本列表加载失败：" + (ex.getCause() == null ? ex.getMessage() : ex.getCause().getMessage()));
                     verStatus.setStyle("-fx-text-fill: #ff8a7a;");
                 });
                 return;
             }
             if (versions.isEmpty()) {
-                Platform.runLater(() -> verStatus.setText("该 Mod 没有可下载的版本"));
+                Platform.runLater(() -> {
+                    showMcLoading(false, modDlPage);
+                    verStatus.setText("该 Mod 没有可下载的版本");
+                });
                 return;
             }
             // 分组计算放后台线程：大 Mod（上百游戏版本 × 上千版本）的组合遍历放 FX 线程会卡死界面
             ModVerModel model = computeModVerGroups(versions);
             Platform.runLater(() -> {
-                if (detail.getScene() == null) return;   // 已退出详情页，过期响应作废
+                showMcLoading(false, modDlPage);   // 数据已返回：先收动画，再铺内容
+                if (detail.getScene() == null) {   // 已退出详情页，过期响应作废
+                    return;
+                }
                 // 版本在 200ms 内就到时入场动画的整页缓存还开着：先关缓存再建卡，
                 // 否则分组卡进缓存会反复重建超大纹理，直接卡死
                 if (detail.isCache()) {
@@ -8497,10 +8591,70 @@ public final class App extends Application {
 
                 ScrollPane scroll = new ScrollPane(panel);
         wrapScroll(scroll);
+        settingsScroll = scroll;
+
+        // 全局搜索：设置页各项都能搜到，回车跳转并定位到对应卡片
+        cardHitsByKind.put("settings", List.of(
+                settingHit("游戏目录", "设置 · 游戏文件夹位置", dirCard,
+                        "目录 文件夹 路径 minecraft gameDir .minecraft 位置"),
+                settingHit("内存分配", "设置 · 自动配置 / 自定义 / 启动前内存优化", memCard,
+                        "内存 分配 自动配置 自定义 内存优化 Xmx 已使用 占用"),
+                settingHit("Java 运行环境", "设置 · 自动选择 / 手动路径 / 重新扫描", javaCard,
+                        "java jdk jre 运行环境 路径 自动选择 重新扫描 扫描"),
+                settingHit("版本隔离", "设置 · 每个版本独立 Mod / 存档目录", javaCard,
+                        "隔离 独立目录 mods 存档 互不干扰"),
+                settingHit("下载设置", "设置 · 下载源 / 线程数 / 速度限制 / SSL", dlCard,
+                        "下载 下载源 镜像 官方 测速 线程 并发 速度 限速 SSL 证书 目标文件夹"),
+                settingHit("Java 虚拟机参数", "设置 · JVM 参数", advCard,
+                        "jvm 虚拟机 参数 启动参数 Xmx Xms 垃圾回收"),
+                settingHit("游戏窗口与启动行为", "设置 · 窗口标题 / 可见性 / 优先级 / 分辨率", winCard,
+                        "窗口 标题 自定义信息 可见性 隐藏 退出 进程 优先级 大小 分辨率 1600 1920 2560"),
+                settingHit("离线皮肤", "设置 · Steve / Alex / 正版 / 自定义皮肤", skinCard,
+                        "皮肤 steve alex 正版 自定义 导入 png 离线"),
+                settingHit("自定义背景图", "设置 · 背景图 / 蒙版浓度 / 适配窗口", bgCard,
+                        "背景 背景图 蒙版 透明度 浓度 适配 恢复默认"),
+                settingHit("背景音乐", "设置 · 播放列表 / 音量 / 随机 / 循环 / 游戏联动", musicCard,
+                        "音乐 背景音乐 播放 音量 随机 循环 自动播放 游戏联动 上一首 下一首"),
+                settingHit("高级选项", "设置 · GC / Agent / 高性能显卡 / 启动前命令", advCard,
+                        "高级 gc g1gc zgc shenandoah launchwrapper agent unsaf agent 显卡 独显 高性能 启动前 命令 游戏参数"),
+                settingHit("关于与更新", "设置 · 检查更新 / 更新日志 / 当前版本", aboutCard,
+                        "关于 更新 检查更新 更新日志 版本 about"),
+                settingHit("设置备份", "设置 · 导出 / 导入全部设置", bakCard,
+                        "备份 导出 导入 config 迁移 恢复设置")));
 
         VBox page = new VBox(scroll);
         VBox.setVgrow(scroll, Priority.ALWAYS);
         return page;
+    }
+
+    /** 设置项搜索条目：跳转设置页、滚动到对应卡片并高亮 */
+    private SearchHit settingHit(String label, String hint, Node card, String keywords) {
+        return new SearchHit(label, hint, () -> openSettingCard(card, label), keywords);
+    }
+
+    private void openSettingCard(Node card, String name) {
+        showPage(settingsPage, "设置");
+        if (card == null) return;
+        Platform.runLater(() -> {
+            if (settingsScroll != null && settingsScroll.getContent() instanceof Parent content) {
+                content.applyCss();
+                content.layout();
+                Bounds cb = card.localToScene(card.getBoundsInLocal());
+                Bounds vb = settingsScroll.localToScene(settingsScroll.getBoundsInLocal());
+                double contentH = content.getBoundsInLocal().getHeight();
+                double viewH = settingsScroll.getViewportBounds().getHeight();
+                double scrollable = Math.max(1, contentH - viewH);
+                double y = cb.getMinY() - vb.getMinY() + settingsScroll.getVvalue() * scrollable;
+                settingsScroll.setVvalue(Math.max(0, Math.min(1, (y - 20) / scrollable)));
+            }
+            // 高亮目标卡片 1.5 秒
+            String old = card.getStyle();
+            card.setStyle("-fx-border-color: #2dd4bf; -fx-border-width: 2; -fx-border-radius: 14;");
+            PauseTransition pt = new PauseTransition(Duration.seconds(1.5));
+            pt.setOnFinished(ev -> card.setStyle(old == null ? "" : old));
+            pt.play();
+            showToast("已定位设置项：" + name, false);
+        });
     }
 
     private void applyGameDir() {
@@ -10047,15 +10201,22 @@ public final class App extends Application {
         }
         saveConfig();
 
-        // 进游戏前检查 Java：没有满足要求的 Java 就弹窗报错并阻止启动（不再自动下载 JDK）
+        // 进游戏前检查 Java：需要 Java 8 且本机缺失的旧版本，不拦启动，交给 launch 自动下载；
+        // 其他情况（需要高版本 Java / 版本设置指定了错误的 Java）才弹窗阻止
         MinecraftService.JavaCheck jc = mc.checkJavaForLaunch(id, vs.javaPath);
         if (!jc.ok()) {
-            statusLabel.setText("缺少可用的 Java，已阻止启动");
-            log("启动已阻止：本机没有满足该版本要求的 Java。");
-            // 缓存里可能是上次扫描的 #empty：清掉，用户装好 Java 后再点「启动游戏」会重新扫盘
-            JavaLocator.clearCache();
-            showJavaMissingDialog("无法启动游戏：缺少 Java", jc.message(), jc.requiredMajor());
-            return;
+            boolean canAutoDownload = mc.autoJava
+                    && (vs.javaPath == null || vs.javaPath.isBlank())
+                    && jc.requiredMajor() <= 8;
+            if (!canAutoDownload) {
+                statusLabel.setText("缺少可用的 Java，已阻止启动");
+                log("启动已阻止：本机没有满足该版本要求的 Java。");
+                // 缓存里可能是上次扫描的 #empty：清掉，用户装好 Java 后再点「启动游戏」会重新扫盘
+                JavaLocator.clearCache();
+                showJavaMissingDialog("无法启动游戏：缺少 Java", jc.message(), jc.requiredMajor());
+                return;
+            }
+            log("本机没有 Java 8，启动时将自动下载 Mojang 官方 Java 8 运行时（仅首次，约 40MB）…");
         }
 
         // 启动前环境体检：致命项弹窗确认，提醒项记日志（体检只做本地 stat，毫秒级）
@@ -10088,6 +10249,7 @@ public final class App extends Application {
         launchBtn.setDisable(true);
         launchProg.setProgress(0);
         statusLabel.setText("正在准备启动…");
+        quietDownloadNotice = true;   // 启动不是下载任务：结束时静默，不弹托盘「下载完成」
         onDownloadStart("启动 " + id);
         // 组装该版本的启动覆盖项
         MinecraftService.LaunchOpts opts = new MinecraftService.LaunchOpts();
@@ -10218,57 +10380,135 @@ public final class App extends Application {
     }
 
     /* ==================== 版本列表 / 安装 ==================== */
-    private StackPane mcLoading;   // MC 苦力怕加载动画覆盖层（懒创建）
+    private StackPane mcLoading;   // 加载动画覆盖层（懒创建）
+    private VBox mcLoadingBox;     // 动画本体容器（按内容列表区域居中）
+    private ForgeSplash forge;     // 像素风铁锤砸铁砧
+    // 各页面正在进行的加载数：快速切页时多个子页可能同时在加载，动画只跟随当前可见页，
+    // 且一个页面加载结束不会误收另一个页面的动画
+    private final Map<Node, Integer> loadingBusy = new java.util.IdentityHashMap<>();
+    // 各页面的居中锚点：实际展示版本/Mod 列表的容器
+    private final Map<Node, Node> loadingAnchors = new java.util.IdentityHashMap<>();
 
-    /** MC 苦力怕脸加载动画：绿底方块 + 黑色眼嘴，脉动循环，显示在页面正中央 */
+    /** 加载动画：仿旧版 Forge 启动画面的像素风「铁锤砸铁砧」 */
     private StackPane buildMcLoading() {
-        Rectangle face = new Rectangle(76, 76, Color.web("#4CA52D"));
-        face.setArcWidth(12); face.setArcHeight(12);
-        Color black = Color.web("#111111");
-        Rectangle eyeL = new Rectangle(9, 9, 18, 18); eyeL.setFill(black);
-        Rectangle eyeR = new Rectangle(49, 9, 18, 18); eyeR.setFill(black);
-        Rectangle mouth = new Rectangle(29, 38, 18, 18); mouth.setFill(black);
-        Rectangle footL = new Rectangle(20, 56, 16, 12); footL.setFill(black);
-        Rectangle footR = new Rectangle(40, 56, 16, 12); footR.setFill(black);
-        Group creeper = new Group(face, eyeL, eyeR, mouth, footL, footR);
-        ScaleTransition pulse = new ScaleTransition(Duration.millis(650), creeper);
-        pulse.setToX(1.1); pulse.setToY(1.1);
-        pulse.setAutoReverse(true);
-        pulse.setCycleCount(Animation.INDEFINITE);
-        pulse.play();
-        Label tip = new Label("正在获取版本列表…");
+        forge = new ForgeSplash();
+        StackPane holder = new StackPane(forge.node());
+        holder.setMinSize(200, 180);
+        holder.setPrefSize(200, 180);
+        holder.setMaxSize(200, 180);
+        holder.setMouseTransparent(true);
+
+        Label tip = new Label("正在获取…");
         tip.getStyleClass().addAll("muted", "small");
-        VBox box = new VBox(14, creeper, tip);
-        box.setAlignment(Pos.CENTER);
-        StackPane ov = new StackPane(box);
+        mcLoadingBox = new VBox(2, holder, tip);
+        mcLoadingBox.setAlignment(Pos.CENTER);
+        mcLoadingBox.setMouseTransparent(true);
+        StackPane ov = new StackPane(mcLoadingBox);
         ov.setAlignment(Pos.CENTER);
         ov.setMouseTransparent(true);   // 遮罩只做展示，不拦截点击（按钮加载时已 disable）
-        ov.getStyleClass().add("mc-loading");
         return ov;
     }
 
-    /** 显示/隐藏 MC 加载动画（页面正中央）；首次调用时挂到场景根 */
+    /** 显示/隐藏加载动画（仅当仍停留在发起加载的页面时可见；切页自动暂停并隐藏） */
     private void showMcLoading(boolean on) {
-        if (mcLoading == null) {
-            mcLoading = buildMcLoading();
-            javafx.scene.Parent r = mainStage.getScene().getRoot();
-            if (r instanceof StackPane sp) sp.getChildren().add(mcLoading);
-            else if (r instanceof Pane p) p.getChildren().add(mcLoading);
+        showMcLoading(on, null, null);
+    }
+
+    private void showMcLoading(boolean on, Pane owner) {
+        showMcLoading(on, owner, null);
+    }
+
+    private void showMcLoading(boolean on, Pane owner, Node anchor) {
+        // 以页面为 key 分别计数：快速切页时一个页面加载结束不会误收另一个页面仍在等待的动画
+        Node key = owner != null ? owner : currentPage;
+        if (key == null) return;
+        if (on) {
+            // 只记「该页正在加载」，不做累加：重复切页/自动重搜可能并发多个请求，
+            // 累加的话任何一个请求卡住都会让动画一直收不掉
+            loadingBusy.put(key, 1);
+            if (anchor != null) loadingAnchors.put(key, anchor);
+        } else {
+            loadingBusy.remove(key);
+            loadingAnchors.remove(key);
         }
-        mcLoading.setVisible(on);
-        mcLoading.setManaged(on);
+        syncMcLoading();
+    }
+
+    /** 同步动画：只跟随「当前真正显示在界面上、且仍在加载」的页面 */
+    private void syncMcLoading() {
+        Node shown = null;
+        for (Node n : loadingBusy.keySet()) {
+            if (!isEffectivelyVisible(n)) continue;
+            shown = n;
+            if (n == currentPage) break;   // 优先当前页面
+        }
+        boolean visible = shown != null;
+        if (mcLoading == null) {
+            if (!visible) return;
+            mcLoading = buildMcLoading();
+            // 挂到页面容器上（而不是场景根），保证浮在页面卡片内容之上
+            if (pageHolder != null) pageHolder.getChildren().add(mcLoading);
+        }
+        mcLoading.setVisible(visible);
+        mcLoading.setManaged(visible);
+        // 动画显示期间隐藏版本列表自带的「暂无数据」占位，避免和「正在获取…」叠在一起
+        if (manifestList != null) {
+            if (visible) manifestList.setPlaceholder(null);
+            else if (manifestList.getPlaceholder() == null) manifestList.setPlaceholder(new Label("暂无数据"));
+        }
+        if (visible) mcLoading.toFront();   // 确保浮在页面卡片之上，不被半透明卡片盖住
+        if (visible && mcLoadingBox != null && pageHolder != null && pageHolder.getScene() != null) {
+            // 刚切页时新页面可能还没完成布局，先强制布局一次，否则锚点坐标是旧的/为零，动画会偏上
+            pageHolder.applyCss();
+            pageHolder.layout();
+            // 居中到「实际展示版本/Mod 列表的区域」，而不是整个页面
+            Node anchor = loadingAnchors.get(shown);
+            javafx.geometry.Bounds ph = null;
+            if (anchor != null && anchor.getScene() != null) {
+                javafx.geometry.Bounds b = anchor.localToScene(anchor.getBoundsInLocal());
+                if (b.getWidth() > 10 && b.getHeight() > 10) ph = b;
+            }
+            if (ph == null) {
+                javafx.geometry.Bounds base = pageHolder.localToScene(pageHolder.getBoundsInLocal());
+                ph = new javafx.geometry.BoundingBox(
+                        base.getMinX(), base.getMinY() + 90,
+                        base.getWidth(), Math.max(60, base.getHeight() - 120));
+            }
+            double cx = (ph.getMinX() + ph.getMaxX()) / 2;
+            // 搜索/筛选/状态行也在滚动区顶部，卡片区域的重心比视口中心略低，整体下移一点
+            double cy = anchor instanceof ScrollPane
+                    ? ph.getMinY() + ph.getHeight() * 0.57
+                    : (ph.getMinY() + ph.getMaxY()) / 2;
+            javafx.geometry.Bounds base = pageHolder.localToScene(pageHolder.getBoundsInLocal());
+            double sx = (base.getMinX() + base.getMaxX()) / 2;
+            double sy = (base.getMinY() + base.getMaxY()) / 2;
+            mcLoadingBox.setTranslateX(cx - sx);
+            mcLoadingBox.setTranslateY(cy - sy);
+        }
+        if (forge != null) {
+            if (visible) forge.play();
+            else forge.pause();
+        }
+    }
+
+    /** 节点自身及所有祖先都可见、且仍挂在场景上（Hub 子页切走后旧页会脱离场景） */
+    private static boolean isEffectivelyVisible(Node n) {
+        if (n == null || n.getScene() == null) return false;
+        for (Node c = n; c != null; c = c.getParent()) if (!c.isVisible()) return false;
+        return true;
     }
 
     private void onLoadManifest() {
         manifestBtn.setDisable(true);
         manifestInfo.setText(I18n.t("正在获取版本列表…"));
-        showMcLoading(true);
+        showMcLoading(true, versionsPage, manifestList);
         pool.submit(() -> {
             try {
                 List<VersionEntry> list = mc.getManifest();
                 long releases = list.stream().filter(v -> "release".equals(v.type)).count();
                 long snapshots = list.stream().filter(v -> "snapshot".equals(v.type)).count();
                 Platform.runLater(() -> {
+                    showMcLoading(false, versionsPage);   // 数据已返回：先收动画，再铺内容
                     manifestCache = list;
                     manifestInfo.setText("共 " + list.size() + " 个版本 · "
                             + releases + " 正式 · " + snapshots + " 快照");
@@ -10277,15 +10517,13 @@ public final class App extends Application {
                 });
             } catch (Exception ex) {
                 Platform.runLater(() -> {
+                    showMcLoading(false, versionsPage);
                     manifestInfo.setText(I18n.t("获取失败"));
                     log("获取版本列表失败：" + ex.getMessage());
                     alert("获取版本列表失败", ex.getMessage());
                 });
             } finally {
-                Platform.runLater(() -> {
-                    manifestBtn.setDisable(false);
-                    showMcLoading(false);
-                });
+                Platform.runLater(() -> manifestBtn.setDisable(false));
             }
         });
     }
@@ -10830,6 +11068,7 @@ public final class App extends Application {
                 status.setText("没找到启动器 exe 的位置（可能是以 jar 方式运行），请用「打开发布页」手动下载。");
                 status.setVisible(true);
                 status.setManaged(true);
+                st.sizeToScene();   // 新行显示后同步窗口高度，避免文字/按钮挤在一起
                 return;
             }
             upd.setDisable(true);
@@ -10841,11 +11080,13 @@ public final class App extends Application {
             status.setVisible(true);
             status.setManaged(true);
             status.setText("正在下载 " + up.tag() + "…");
+            st.sizeToScene();   // 进度条与状态行出现后窗口要跟着长高，否则会和按钮重叠
             pool.submit(() -> downloadAndApplyUpdate(up, exe, bar, status, () -> {
                 upd.setText("立即更新");
                 upd.setDisable(false);
                 later.setDisable(false);
                 page.setDisable(false);
+                st.sizeToScene();
             }));
         });
         HBox btns = new HBox(10, later, page, upd);

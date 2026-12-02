@@ -210,6 +210,26 @@
 }
 .dark-box:focused { -fx-border-color: #0d9488; }
 
+/* ---- 顶部全局搜索框（面包屑右侧空白处） ---- */
+.top-search {
+  -fx-background-color: rgba(255, 255, 255, 0.62);
+  -fx-text-fill: #22333b;
+  -fx-prompt-text-fill: #6f828b;
+  -fx-background-radius: 9;
+  -fx-background-insets: 1;
+  -fx-border-color: rgba(255, 255, 255, 0.75);
+  -fx-border-radius: 10;
+  -fx-border-width: 1;
+  -fx-padding: 5 10;
+  -fx-font-size: 12px;
+  -fx-highlight-fill: rgba(45, 212, 191, 0.45);
+  -fx-highlight-text-fill: #0b3a36;
+}
+.top-search:focused {
+  -fx-background-color: rgba(255, 255, 255, 0.9);
+  -fx-border-color: #0d9488;
+}
+
 /* 可编辑下拉框（游戏版本）：内嵌编辑器、按钮单元格与箭头钮全部透明，露出 dark-box 底，
    与旁侧下拉（加载器/排序/下载到）完全同一套风格 */
 .combo-box.dark-box .text-field {
