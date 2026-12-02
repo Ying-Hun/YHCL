@@ -32,6 +32,8 @@ bin/
 ### 构建产物 ###
 target/
 out/
+# 打包的 exe 只随 GitHub/Gitee Release 发布，不进仓库
+/YHCL.exe
 
 ### 运行时配置与日志（可能含账号/令牌，不入库） ###
 config.json
