@@ -665,14 +665,82 @@ public final class MinecraftService {
     }
 
     /* ============ 删除版本（只删 versions/<id>，存档/mods 不动） ============ */
+    /** 待删除目录：先移出 versions 再慢慢删，文件被占用也不会让版本继续显示在列表里 */
+    private static final String TRASH_DIR = ".yhcl-trash";
+
+    /** 启动时清理上次没删干净的回收目录 */
+    public void cleanupTrash() {
+        Path t = gameDir.resolve(TRASH_DIR);
+        if (!Files.isDirectory(t)) return;
+        try (var s = Files.list(t)) {
+            s.forEach(this::deleteTree);
+        } catch (IOException ignored) { }
+        try { Files.deleteIfExists(t); } catch (IOException ignored) { }
+    }
+
     public void deleteVersion(String id) throws IOException {
         Path dir = gameDir.resolve("versions").resolve(id);
         if (!Files.isDirectory(dir)) throw new IOException("版本不存在：" + id);
-        try (var s = Files.walk(dir)) {
-            s.sorted(Comparator.reverseOrder()).forEach(p -> {
-                try { Files.delete(p); } catch (IOException ignored) { }
-            });
+
+        // 关键：先把目录移出 versions（改名/移动通常不受内部文件被占用影响），
+        // 版本选择列表立刻就不再有它；文件再异步慢慢删，删不掉留给下次启动清理
+        Path trash = gameDir.resolve(TRASH_DIR).resolve(id + "-" + System.currentTimeMillis());
+        boolean moved = false;
+        try {
+            Files.createDirectories(trash.getParent());
+            Files.move(dir, trash);
+            moved = true;
+        } catch (IOException ignored) { }
+
+        Path target = moved ? trash : dir;
+        for (int attempt = 0; attempt < 3 && Files.exists(target); attempt++) {
+            if (attempt > 0) {
+                try { Thread.sleep(300); } catch (InterruptedException ignored) { }
+            }
+            deleteTree(target);
         }
+        if (!moved && Files.exists(target)) {
+            // 原地删不掉时交给系统命令兜底（能处理只读/系统属性等特殊情况）
+            try {
+                Process p = new ProcessBuilder("cmd", "/c", "rd", "/s", "/q", target.toString())
+                        .redirectErrorStream(true).start();
+                p.waitFor(20, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (Exception ignored) { }
+        }
+
+        if (!moved && Files.exists(dir)) {
+            List<Path> left = new ArrayList<>();
+            try (var s = Files.walk(dir)) {
+                s.limit(5).forEach(left::add);
+            } catch (IOException ignored) { }
+            StringBuilder sb = new StringBuilder();
+            for (Path p : left) {
+                if (sb.length() > 0) sb.append("、");
+                sb.append(p.getFileName());
+            }
+            throw new IOException("版本目录被占用，无法移动或删除"
+                    + (sb.length() == 0 ? "" : "（" + sb + "）")
+                    + "。请先关闭正在运行的游戏，或手动删除：" + dir);
+        }
+        if (moved && Files.exists(target)) {
+            Launcher.diag("版本已移出列表，但文件被占用未删净：" + target);
+        }
+    }
+
+    /** 反向遍历删除；只读文件先清属性再删 */
+    private void deleteTree(Path dir) {
+        try (var s = Files.walk(dir)) {
+            for (Path p : (Iterable<Path>) s.sorted(Comparator.reverseOrder())::iterator) {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (IOException first) {
+                    try {
+                        p.toFile().setWritable(true);
+                        Files.deleteIfExists(p);
+                    } catch (IOException ignored) { }
+                }
+            }
+        } catch (IOException ignored) { }
     }
 
     /** 尽力删除目录树，失败静默；仅用于安装失败后清理空壳目录 */

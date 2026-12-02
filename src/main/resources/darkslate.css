@@ -472,17 +472,17 @@
 
 /* ---- 版本选择页的版本行 ---- */
 .ver-row {
-  -fx-background-color: rgba(255, 255, 255, 0.60);
+  -fx-background-color: rgba(255, 255, 255, 0.26);
   -fx-background-radius: 11;
   -fx-background-insets: 1;
-  -fx-border-color: rgba(255, 255, 255, 0.85);
+  -fx-border-color: rgba(255, 255, 255, 0.45);
   -fx-border-radius: 12;
   -fx-border-width: 1;
   -fx-padding: 8 12;
   -fx-cursor: hand;
 }
 .ver-row:hover {
-  -fx-background-color: rgba(45, 212, 191, 0.14);
+  -fx-background-color: rgba(45, 212, 191, 0.20);
   -fx-border-color: #2dd4bf;
 }
 .ver-row-name { -fx-font-weight: 700; -fx-font-size: 13.5px; }

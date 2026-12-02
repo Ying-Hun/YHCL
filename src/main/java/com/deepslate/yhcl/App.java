@@ -203,6 +203,20 @@ public final class App extends Application {
     private StackPane rootPane;
     /** 开屏动画层（盖在 rootPane 最上，初始化完成后淡出移除） */
     private StackPane splashLayer;
+    /* ---- 托盘常驻 ---- */
+    private java.awt.TrayIcon trayIcon;      // null = 系统不支持托盘，关闭窗口仍直接退出
+    private Stage trayMenuStage;             // 托盘右键菜单（JavaFX 自绘，避免 AWT 菜单中文乱码）
+    private double trayMenuW = 170, trayMenuH = 90;   // 菜单实际尺寸（show 之前定位用）
+    private boolean trayMenuFocusedOnce;     // 菜单拿到过焦点后才允许「失焦即收起」，避免刚弹出就被主窗抢焦点收起
+    private boolean exitAfterDownload;       // 关闭窗口时有下载在跑：下载完成后自动退出
+    private String lastDownloadTitle = "";   // 通知里显示的下载任务名
+    /* ---- 全局搜索（Ctrl+K） ---- */
+    private StackPane gsLayer;
+    private TextField gsField;
+    private ListView<SearchHit> gsList;
+    private boolean searchKeysInstalled;     // Ctrl+K / Esc / Enter 的 Scene 过滤器只注册一次
+    /** 搜索结果条目：label 显示、hint 分类、action 跳转 */
+    private record SearchHit(String label, String hint, Runnable action) { }
     private Label toast;
     private PauseTransition toastHide;
     private List<VersionEntry> manifestCache = List.of();
@@ -305,6 +319,8 @@ public final class App extends Application {
     private javafx.scene.media.MediaPlayer bgPlayer;   // 背景音乐播放器（不在场景树，rebuildUI 不打断播放）
     private SmtcBridge smtc;              // SMTC 系统媒体控制桥（懒初始化）
     private boolean smtcTried;            // SMTC init 失败只试一次
+    private String ffmpegPath;            // 外部 ffmpeg 路径（FLAC 转码优先使用，探测一次后缓存）
+    private boolean ffmpegChecked;        // 是否已探测过 ffmpeg
     private StackPane musicBall;          // 右下角音乐圆球（PCL 式，常驻）
     private Label musicBallIcon;          // ♪ 播放中 / ▶ 已暂停
     private Label musicFileLb, musicStatusLb;
@@ -742,6 +758,7 @@ public final class App extends Application {
         installCss(scene);
         installModDrop(scene);   // 拖入 .jar / 整合包压缩包自动安装
         installWheelBoost(scene);   // 滚轮加速（所有可滚区域）
+        installSearch(scene);       // Ctrl+K 全局搜索面板
         // 诊断：事件是否进入场景（配合 yhcl.log 判定"点击/滚轮无反应"是事件链断了还是动作链断了）
         scene.addEventFilter(javafx.scene.input.MouseEvent.MOUSE_PRESSED, e ->
                 Launcher.diag("MOUSE_PRESSED target=" + e.getTarget()));
@@ -777,6 +794,19 @@ public final class App extends Application {
             if (logo != null) stage.getIcons().add(logo);   // 资源缺失时跳过，避免 getIcons() 收 null 直接崩溃
         }
         stage.setOnCloseRequest(e -> {
+            // 只有「正在下载」才收进托盘等待完成；空闲时关闭即退出
+            boolean downloading = mc.monitor.running() && trayIcon != null;
+            if (downloading) {
+                e.consume();
+                exitAfterDownload = true;
+                stage.hide();
+                try {
+                    trayIcon.displayMessage("YHCL · 下载进行中",
+                            "已最小化到托盘，下载完成后启动器会自动关闭",
+                            java.awt.TrayIcon.MessageType.INFO);
+                } catch (Exception ignored) { }
+                return;
+            }
             shutdownLauncher();
         });
         // 窗口尺寸变化 → 防抖重建液态玻璃背景
@@ -784,6 +814,8 @@ public final class App extends Application {
         stage.heightProperty().addListener((o, a, b) -> scheduleGlassRefresh());
         stage.show();
         mainStage = stage;
+        Platform.setImplicitExit(false);   // 托盘常驻：主窗隐藏后 JavaFX 运行时不能自动退出
+        installTray();   // 托盘常驻：关闭窗口不退出，下载完成弹系统通知
         Platform.runLater(this::scheduleGlassRefresh);   // 首轮布局完成后套上玻璃
 
         if (GLASS_DBG) {   // 调试导航钩子：启动时读 glass-nav.txt 直达指定页面（交付版 GLASS_DBG=false 不生效）
@@ -844,6 +876,7 @@ public final class App extends Application {
         playSplashIn(() -> {
             loadConfig();
             detectLocalGameDir();
+            mc.cleanupTrash();   // 清理上次删除时被占用、没删净的版本目录
             ensureJavaOnFirstRun();
             refreshInstalled();
             showPage(homePage, "首页");
@@ -1302,19 +1335,48 @@ public final class App extends Application {
      *  ② 转换流 frameLength=-1，AudioSystem.write(WAVE) 抛 "stream length not specified"——
      *  故目标位深跟随源、全量读入内存后手写 WAV 头 */
     private Path flacToWav(Path flac) throws Exception {
+        // 缓存名带 .16：旧版本可能留下非 16bit WAV（JavaFX 放不出），不能复用
         Path out = Launcher.appDir().resolve("cache").resolve("music")
-                .resolve(flac.getFileName().toString() + ".wav");
+                .resolve(flac.getFileName().toString() + ".16.wav");
         if (Files.exists(out) && Files.getLastModifiedTime(out).toMillis()
                 >= Files.getLastModifiedTime(flac).toMillis()) return out;
         Files.createDirectories(out.getParent());
+
+        // 首选外部 ffmpeg（原生解码，任意位深/采样率都稳，直接输出 16bit 44.1k 立体声 WAV）
+        String ff = ffmpegExe();
+        if (ff != null) {
+            Path tmp = out.resolveSibling(out.getFileName() + ".part");
+            try {
+                Process pr = new ProcessBuilder(ff, "-y", "-v", "error", "-i", flac.toString(),
+                        "-vn", "-map", "0:a:0", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le",
+                        "-f", "wav", tmp.toString()).redirectErrorStream(true).start();
+                String err = new String(pr.getInputStream().readAllBytes(),
+                        java.nio.charset.StandardCharsets.UTF_8);
+                if (!pr.waitFor(300, java.util.concurrent.TimeUnit.SECONDS)) {
+                    pr.destroyForcibly();
+                    throw new IOException("ffmpeg 转换超时");
+                }
+                if (pr.exitValue() != 0 || !Files.isRegularFile(tmp) || Files.size(tmp) <= 44) {
+                    throw new IOException(err.isBlank() ? "ffmpeg 退出码 " + pr.exitValue() : err.trim());
+                }
+                Files.move(tmp, out, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                log("FLAC 转码完成（ffmpeg）：" + out.getFileName());
+                return out;
+            } catch (Exception ex) {
+                try { Files.deleteIfExists(tmp); } catch (Exception ignored) { }
+                log("ffmpeg 转码失败，改用 jflac：" + ex.getMessage());
+            }
+        }
+
+        // 回退：jflac 按源位深解码，再手动降到 16bit（JavaFX 只认 16bit PCM WAV）
         javax.sound.sampled.AudioInputStream ais =
                 javax.sound.sampled.AudioSystem.getAudioInputStream(flac.toFile());
         javax.sound.sampled.AudioFormat fmt = ais.getFormat();
-        int bits = fmt.getSampleSizeInBits() <= 0 ? 16 : fmt.getSampleSizeInBits();
+        int srcBits = fmt.getSampleSizeInBits() <= 0 ? 16 : fmt.getSampleSizeInBits();
         int ch = fmt.getChannels() <= 0 ? 2 : fmt.getChannels();
         javax.sound.sampled.AudioFormat target = new javax.sound.sampled.AudioFormat(
                 javax.sound.sampled.AudioFormat.Encoding.PCM_SIGNED,
-                fmt.getSampleRate(), bits, ch, (bits / 8) * ch, fmt.getSampleRate(), false);
+                fmt.getSampleRate(), srcBits, ch, (srcBits / 8) * ch, fmt.getSampleRate(), false);
         javax.sound.sampled.AudioInputStream conv =
                 javax.sound.sampled.AudioSystem.getAudioInputStream(target, ais);
         java.io.ByteArrayOutputStream pcm = new java.io.ByteArrayOutputStream(1 << 24);
@@ -1326,11 +1388,83 @@ public final class App extends Application {
             try { conv.close(); } catch (Exception ignored) { }
             try { ais.close(); } catch (Exception ignored) { }
         }
-        try (java.io.OutputStream os = Files.newOutputStream(out)) {
-            writeWavHeader(os, pcm.size(), (int) fmt.getSampleRate(), ch, bits);
-            pcm.writeTo(os);
+        byte[] data = pcm.toByteArray();
+        int bits = srcBits;
+        if (srcBits != 16) {
+            data = to16Bit(data, srcBits);
+            bits = 16;
         }
+        try (java.io.OutputStream os = Files.newOutputStream(out)) {
+            writeWavHeader(os, data.length, (int) fmt.getSampleRate(), ch, bits);
+            os.write(data);
+        }
+        log("FLAC 转码完成（jflac）：" + out.getFileName());
         return out;
+    }
+
+    /** 探测 ffmpeg：PATH → WinGet 安装目录 → 常见目录；结果只探测一次 */
+    private String ffmpegExe() {
+        if (ffmpegChecked) return ffmpegPath;
+        ffmpegChecked = true;
+        String path = System.getenv("PATH");
+        if (path != null) {
+            for (String d : path.split(";")) {
+                if (d.isBlank()) continue;
+                java.io.File f = new java.io.File(d.trim(), "ffmpeg.exe");
+                if (f.isFile()) { ffmpegPath = f.getAbsolutePath(); break; }
+            }
+        }
+        String local = System.getenv("LOCALAPPDATA");
+        String userHome = System.getProperty("user.home");
+        if (ffmpegPath == null && local != null) {
+            Path link = Path.of(local, "Microsoft", "WinGet", "Links", "ffmpeg.exe");
+            if (Files.isRegularFile(link)) ffmpegPath = link.toString();
+        }
+        // WinGet 包目录：只遍历 Gyan.FFmpeg* 子目录，避免逐个深度扫描 Packages（里面常有拒绝访问的目录）
+        if (ffmpegPath == null && local != null) {
+            Path pkgs = Path.of(local, "Microsoft", "WinGet", "Packages");
+            if (Files.isDirectory(pkgs)) {
+                try (java.nio.file.DirectoryStream<Path> dirs =
+                             Files.newDirectoryStream(pkgs, "Gyan.FFmpeg*")) {
+                    for (Path d : dirs) {
+                        try (java.util.stream.Stream<Path> walk = Files.walk(d, 4)) {
+                            ffmpegPath = walk.filter(f -> f.getFileName().toString()
+                                            .equalsIgnoreCase("ffmpeg.exe"))
+                                    .map(Path::toString).findFirst().orElse(null);
+                        } catch (Exception ignored) { }
+                        if (ffmpegPath != null) break;
+                    }
+                } catch (Exception ignored) { }
+            }
+        }
+        if (ffmpegPath == null) {
+            java.util.List<String> cands = new java.util.ArrayList<>();
+            if (userHome != null) cands.add(userHome + "\\scoop\\shims\\ffmpeg.exe");
+            cands.add("C:\\ProgramData\\chocolatey\\bin\\ffmpeg.exe");
+            cands.add("C:\\ffmpeg\\bin\\ffmpeg.exe");
+            cands.add("C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe");
+            for (String c : cands) {
+                if (Files.isRegularFile(Path.of(c))) { ffmpegPath = c; break; }
+            }
+        }
+        return ffmpegPath;
+    }
+
+    /** 8/24/32bit PCM 降为 16bit（保留高位字节） */
+    private static byte[] to16Bit(byte[] src, int bits) {
+        int bytes = bits / 8;
+        if (bytes <= 0) return src;
+        java.nio.ByteBuffer out = java.nio.ByteBuffer
+                .allocate(src.length / bytes * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i + bytes <= src.length; i += bytes) {
+            if (bits == 8) {
+                out.putShort((short) (((src[i] & 0xFF) - 128) << 8));
+            } else {
+                out.put(src[i + bytes - 2]);
+                out.put(src[i + bytes - 1]);
+            }
+        }
+        return out.array();
     }
 
     /** 手写 44 字节 WAV 头（PCM little-endian，dataSize 为实际字节数） */
@@ -1604,35 +1738,53 @@ public final class App extends Application {
 
     /** 红色警告确认弹窗（PCL 式：红色「警告」标题 + 红分隔线 + 正文 + 确定/取消）；点确定返回 true */
     private boolean confirmWarning(String message) {
-        javafx.scene.control.Dialog<Boolean> dlg = new javafx.scene.control.Dialog<>();
-        if (mainStage != null) dlg.initOwner(mainStage);
+        // 用自定义模态 Stage 而不是 Dialog：Dialog 在部分环境下不显示/立即返回，
+        // 导致「点了删除但什么都没发生」（日志里只有请求、没有结果）
+        boolean[] confirmed = {false};
+        Stage st = new Stage();
+        if (mainStage != null) st.initOwner(mainStage);
+        st.initModality(Modality.APPLICATION_MODAL);
+        st.setTitle("警告");
+        st.setResizable(false);
+
         Label t = new Label("警告");
         t.setStyle("-fx-font-size: 21px; -fx-font-weight: bold; -fx-text-fill: #e5484d;");
-        javafx.scene.layout.Region sep = new javafx.scene.layout.Region();
+        Region sep = new Region();
         sep.setPrefHeight(2);
         sep.setMaxWidth(Double.MAX_VALUE);
         sep.setStyle("-fx-background-color: #e5484d;");
         Label m = new Label(message);
         m.setWrapText(true);
         m.setStyle("-fx-font-size: 14px; -fx-text-fill: #333333;");
-        javafx.scene.control.Button ok = new javafx.scene.control.Button("确定");
+        Button ok = new Button("确定");
         ok.setStyle("-fx-background-color: white; -fx-border-color: #e5484d; -fx-border-width: 1.5;"
                 + " -fx-text-fill: #e5484d; -fx-background-radius: 6; -fx-border-radius: 6; -fx-padding: 6 24;");
-        javafx.scene.control.Button cancel = new javafx.scene.control.Button("取消");
+        Button cancel = new Button("取消");
         cancel.setStyle("-fx-background-color: white; -fx-border-color: #cccccc; -fx-border-width: 1;"
                 + " -fx-text-fill: #333333; -fx-background-radius: 6; -fx-border-radius: 6; -fx-padding: 6 24;");
-        ok.setOnAction(e -> { dlg.setResult(Boolean.TRUE); dlg.close(); });
-        cancel.setOnAction(e -> { dlg.setResult(Boolean.FALSE); dlg.close(); });
-        javafx.scene.layout.HBox btns = new javafx.scene.layout.HBox(10, ok, cancel);
+        ok.setOnAction(e -> { confirmed[0] = true; st.close(); });
+        cancel.setOnAction(e -> st.close());
+        HBox btns = new HBox(10, ok, cancel);
         btns.setAlignment(Pos.CENTER_RIGHT);
-        javafx.scene.layout.VBox box = new javafx.scene.layout.VBox(14, t, sep, m, btns);
-        box.setPadding(new javafx.geometry.Insets(24, 28, 20, 28));
+        VBox box = new VBox(14, t, sep, m, btns);
+        box.setPadding(new Insets(24, 28, 20, 28));
         box.setPrefWidth(470);
-        dlg.getDialogPane().setContent(box);
-        dlg.getDialogPane().getButtonTypes().clear();   // 去掉默认按钮，只留自定义确定/取消
-        dlg.getDialogPane().setStyle("-fx-background-color: white; -fx-background-radius: 14;");
-        var r = dlg.showAndWait();
-        return Boolean.TRUE.equals(r);
+        box.setStyle("-fx-background-color: white;");
+
+        Scene sc = new Scene(box);
+        if (mainScene != null) sc.getStylesheets().setAll(mainScene.getStylesheets());
+        sc.setOnKeyPressed(e -> { if (e.getCode() == javafx.scene.input.KeyCode.ESCAPE) st.close(); });
+        st.setScene(sc);
+        st.setOnShown(e -> {
+            if (mainStage != null) {
+                st.setX(mainStage.getX() + (mainStage.getWidth() - st.getWidth()) / 2);
+                st.setY(mainStage.getY() + (mainStage.getHeight() - st.getHeight()) / 2);
+            }
+            st.toFront();
+            ok.requestFocus();
+        });
+        st.showAndWait();
+        return confirmed[0];
     }
 
     /** 清空背景音乐：红色警告确认后删除音乐文件并清空配置 */
@@ -2849,20 +3001,13 @@ public final class App extends Application {
         HBox.setHgrow(text, Priority.ALWAYS);   // 把垃圾桶挤到行最右侧
 
                         // 放大的悬停垃圾桶：实心深色 SVG 图标（不用线框 emoji），悬停灰色圆角底 + 缩放动画
-        javafx.scene.shape.SVGPath trash = new javafx.scene.shape.SVGPath();
-        trash.setContent("M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z");
-        trash.setFill(Color.web("#22333c"));   // 实心深色，比 muted 淡灰醒目得多
-                trash.setStroke(null);
-        // 用 scaleX/scaleY 放大（绕图标自身中心缩放）；不能用绕原点的 Scale 变换，
-        // 否则图标会被推离按钮中心，出现图标和可点击区域不对齐
-        trash.setScaleX(1.3);
-        trash.setScaleY(1.3);
-        StackPane del = new StackPane(trash);
+        StackPane del = rowIcon("M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z");
         final String delBase = "-fx-background-radius: 10px; -fx-padding: 7 12 7 12;";
         final String delHover = "-fx-background-color: rgba(128,128,128,0.45); "
                 + "-fx-background-radius: 10px; -fx-padding: 7 12 7 12;";
         del.setStyle(delBase);
         del.setCursor(Cursor.HAND);
+        del.setPickOnBounds(true);   // 整个按钮区域（含内边距）都可点击，不只图标本身
         del.setVisible(false);
         del.setManaged(false);
         ScaleTransition delZoom = new ScaleTransition(javafx.util.Duration.millis(150), del);
@@ -2886,19 +3031,27 @@ public final class App extends Application {
         });
 
         // 悬停复制 / 备注按钮（与垃圾桶同款显隐节奏）
-        StackPane dup = hoverIconBtn("⧉", e -> {
+        StackPane dup = hoverIconBtn(rowIcon("M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"), e -> {
             e.consume();
             onDuplicateVersion(id);
         });
-        StackPane noteBtn = hoverIconBtn("✎", e -> {
+        StackPane noteBtn = hoverIconBtn(rowIcon("M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"), e -> {
             e.consume();
             onEditVerNote(id);
         });
+        // 导出整合包（实例备份 / 分享）
+        StackPane exp = hoverIconBtn(rowIcon("M9 16h6v-6h4l-7-7-7 7h4zm-4 2h14v2H5z"), e -> {
+            e.consume();
+            onExportInstance(id);
+        });
+        javafx.scene.control.Tooltip.install(exp, new javafx.scene.control.Tooltip("导出整合包"));
 
-        HBox row = new HBox(12, icon, text, dup, noteBtn, del);
+        HBox row = new HBox(12, icon, text, exp, dup, noteBtn, del);
         row.setAlignment(Pos.CENTER_LEFT);
         row.getStyleClass().add("ver-row");
         row.hoverProperty().addListener((o, was, hover) -> {
+            exp.setVisible(hover);
+            exp.setManaged(hover);
             dup.setVisible(hover);
             dup.setManaged(hover);
             noteBtn.setVisible(hover);
@@ -2919,21 +3072,109 @@ public final class App extends Application {
         return row;
     }
 
-    /** 版本行悬停小按钮：文字图标，hover 变灰底；显隐由行 hover 统一控制 */
-    private StackPane hoverIconBtn(String glyph, javafx.event.EventHandler<javafx.scene.input.MouseEvent> click) {
-        Label ic = new Label(glyph);
-        ic.setStyle("-fx-font-size: 14px;");
-        StackPane b = new StackPane(ic);
+    /** 行尾小图标：24x24 Material 路径，按最大边归一化到 18px，保证各图标视觉尺寸一致 */
+    private StackPane rowIcon(String path) {
+        javafx.scene.shape.SVGPath svg = new javafx.scene.shape.SVGPath();
+        svg.setContent(path);
+        svg.setFill(Color.web("#22333b"));
+        Bounds b = svg.getBoundsInLocal();
+        double k = 18.0 / Math.max(1, Math.max(b.getWidth(), b.getHeight()));
+        svg.setScaleX(k);
+        svg.setScaleY(k);
+        StackPane holder = new StackPane(svg);
+        holder.setMinSize(18, 18);
+        holder.setPrefSize(18, 18);
+        holder.setMaxSize(18, 18);
+        return holder;
+    }
+
+    /** 版本行悬停小按钮：统一图标，hover 变灰底；显隐由行 hover 统一控制 */
+    private StackPane hoverIconBtn(Node icon, javafx.event.EventHandler<javafx.scene.input.MouseEvent> click) {
+        StackPane b = new StackPane(icon);
         final String base = "-fx-background-radius: 10px; -fx-padding: 7 12 7 12;";
         final String hover = "-fx-background-color: rgba(128,128,128,0.45); -fx-background-radius: 10px; -fx-padding: 7 12 7 12;";
         b.setStyle(base);
         b.setCursor(Cursor.HAND);
+        b.setPickOnBounds(true);   // 整个按钮区域（含内边距）都可点击，不只图标本身
         b.setVisible(false);
         b.setManaged(false);
         b.setOnMouseEntered(e -> b.setStyle(hover));
         b.setOnMouseExited(e -> b.setStyle(base));
         b.setOnMouseClicked(click);
         return b;
+    }
+
+    /** 导出实例为整合包 zip：minecraft/ 下带 mods、config、options.txt 等，便于备份或分享 */
+    private void onExportInstance(String id) {
+        FileChooser fc = new FileChooser();
+        fc.setTitle("导出整合包（" + id + "）");
+        fc.setInitialFileName(id + "-yhcl.zip");
+        fc.getExtensionFilters().add(new FileChooser.ExtensionFilter("整合包 (*.zip)", "*.zip"));
+        File out = fc.showSaveDialog(pageHolder.getScene().getWindow());
+        if (out == null) return;
+        showToast("正在导出整合包…", false);
+        Path dst = out.toPath();
+        pool.submit(() -> {
+            try {
+                int n = writeInstanceZip(id, dst);
+                Platform.runLater(() -> {
+                    showToast("已导出整合包（" + n + " 个文件）：" + dst.getFileName(), false);
+                    log("导出整合包：" + dst);
+                });
+            } catch (Exception ex) {
+                Platform.runLater(() -> showToast("导出失败：" + ex.getMessage(), true));
+                log("导出整合包失败：" + id + "：" + ex);
+            }
+        });
+    }
+
+    /** 写实例 zip（返回写入文件数）：mods + config + options.txt / servers.dat 等 */
+    private int writeInstanceZip(String id, Path out) throws IOException {
+        Path vdir = mc.gameDir.resolve("versions").resolve(id);
+        Path base = isolationFor(id) ? vdir : mc.gameDir;
+        int n = 0;
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(
+                new java.io.BufferedOutputStream(Files.newOutputStream(out)))) {
+            n += zipDir(zos, modsDirFor(id), "minecraft/mods/", seen);
+            n += zipDir(zos, base.resolve("config"), "minecraft/config/", seen);
+            for (String f : new String[]{"options.txt", "optionsof.txt", "servers.dat"}) {
+                Path p = base.resolve(f);
+                if (!Files.isRegularFile(p)) continue;
+                zos.putNextEntry(new java.util.zip.ZipEntry("minecraft/" + f));
+                Files.copy(p, zos);
+                zos.closeEntry();
+                n++;
+            }
+            String mcVer = mc.getMcVersion(id);
+            String manifest = "{\"format\":1,\"name\":\"" + id.replace("\"", "")
+                    + "\",\"minecraft\":\"" + (mcVer == null ? "" : mcVer.replace("\"", ""))
+                    + "\",\"loader\":\"" + mc.getVersionLoader(id) + "\"}";
+            zos.putNextEntry(new java.util.zip.ZipEntry("yhcl-pack.json"));
+            zos.write(manifest.getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+        return n;
+    }
+
+    /** 递归把目录内容写进 zip（prefix 为包内前缀），返回文件数 */
+    private int zipDir(java.util.zip.ZipOutputStream zos, Path dir, String prefix,
+                       java.util.Set<String> seen) throws IOException {
+        if (!Files.isDirectory(dir)) return 0;
+        int n = 0;
+        try (java.util.stream.Stream<Path> walk = Files.walk(dir)) {
+            for (Path p : (Iterable<Path>) walk::iterator) {
+                if (!Files.isRegularFile(p)) continue;
+                String rel = dir.relativize(p).toString().replace('\\', '/');
+                String name = prefix + rel;
+                if (!seen.add(name)) continue;
+                zos.putNextEntry(new java.util.zip.ZipEntry(name));
+                Files.copy(p, zos);
+                zos.closeEntry();
+                n++;
+            }
+        }
+        return n;
     }
 
     /** 复制版本：后台整目录复制（json id / jar 同步改名），完成后刷新列表 */
@@ -2971,7 +3212,16 @@ public final class App extends Application {
 
     /** 内置更新日志（新版本在顶部追加；与 Launcher.VERSION 对齐） */
     private static final String CHANGELOG = """
-            v0.1.7beta（当前）
+            v0.1.8beta（当前）
+            · 新增：实例导出整合包（版本行 ⇪，打包 mods / config / options / servers.dat）
+            · 新增：模组体检（缺失依赖、重复 ID、加载器不匹配、无法识别的 jar）
+            · 新增：全局搜索 Ctrl+K（页面 / 已安装版本 / 常用功能快捷跳转）
+            · 新增：托盘常驻 + 下载完成通知（无下载时关闭直接退出，下载中收进托盘并在完成后自动关闭）
+            · 修复：确认弹窗不显示导致删除版本毫无反应
+            · 修复：托盘右键菜单中文显示为方块（改为 JavaFX 自绘菜单）
+            · 优化：版本行图标统一尺寸、行底色更透明
+
+            v0.1.7beta
             · 新增：皮肤创作页（64×64 像素编辑器，平面 / 3D 预览切换，导入导出）
             · 新增：PCL2 风格过渡动画（页面错峰入场、旧页淡出、导航滑块、按钮按压、提示条）
             · 新增：背景音乐（本地音频播放、音量 / 随机 / 循环、系统媒体浮窗 SMTC）
@@ -3241,6 +3491,266 @@ public final class App extends Application {
         }
     }
 
+    /* ==================== 托盘常驻 + 下载通知 ==================== */
+
+    /** 创建托盘图标：支持则关闭窗口仅收进托盘；不支持则保持原「关闭即退出」 */
+    private void installTray() {
+        try {
+            if (!java.awt.SystemTray.isSupported()) return;
+            java.awt.Image img = toAwtImage(loadLogo("/logo-64.png"));
+            if (img == null) img = toAwtImage(loadLogo("/logo-32.png"));
+            if (img == null) return;
+            // AWT 原生 PopupMenu 在 Windows 上无法渲染中文（设置任何字体都显示方块），
+            // 所以右键菜单改用 JavaFX 自绘，文案与应用内完全一致
+            trayIcon = new java.awt.TrayIcon(img, "YHCL · Minecraft 启动器");
+            trayIcon.setImageAutoSize(true);
+            trayIcon.addActionListener(e -> Platform.runLater(this::showMainWindow));
+            trayIcon.addMouseListener(new java.awt.event.MouseAdapter() {
+                @Override public void mouseReleased(java.awt.event.MouseEvent e) {
+                    if (e.isPopupTrigger()) Platform.runLater(App.this::showTrayMenu);
+                }
+            });
+            java.awt.SystemTray.getSystemTray().add(trayIcon);
+            log("托盘图标已启用");
+        } catch (Exception ex) {
+            trayIcon = null;
+            log("托盘不可用（关闭窗口将直接退出）：" + ex.getMessage());
+        }
+    }
+
+    /** 托盘右键菜单：JavaFX 自绘（AWT 原生菜单在 Windows 上中文只能显示方块） */
+    private void showTrayMenu() {
+        if (mainStage == null) return;
+        if (trayMenuStage != null && trayMenuStage.isShowing()) { trayMenuStage.hide(); return; }
+        if (trayMenuStage == null) {
+            VBox menu = new VBox(2);
+            menu.setPadding(new Insets(8));
+            menu.setPrefWidth(170);
+            menu.setStyle("-fx-background-color: rgba(16, 30, 40, 0.97);"
+                    + "-fx-background-radius: 12;"
+                    + "-fx-border-color: rgba(45, 212, 191, 0.45);"
+                    + "-fx-border-radius: 12; -fx-border-width: 1;");
+            Button showBtn = trayMenuBtn("显示主界面");
+            showBtn.setOnAction(e -> { trayMenuStage.hide(); showMainWindow(); });
+            Button exitBtn = trayMenuBtn("退出 YHCL");
+            exitBtn.setOnAction(e -> { trayMenuStage.hide(); shutdownLauncher(); });
+            Region sep = new Region();
+            sep.setPrefHeight(1);
+            sep.setStyle("-fx-background-color: rgba(255, 255, 255, 0.15);");
+            menu.getChildren().addAll(showBtn, sep, exitBtn);
+            Scene sc = new Scene(menu);
+            sc.setFill(Color.TRANSPARENT);
+            trayMenuStage = new Stage(StageStyle.TRANSPARENT);
+            trayMenuStage.setScene(sc);
+            trayMenuStage.setAlwaysOnTop(true);
+            trayMenuStage.focusedProperty().addListener((o, a, f) -> {
+                if (f) {
+                    trayMenuFocusedOnce = true;
+                } else if (trayMenuFocusedOnce) {
+                    trayMenuFocusedOnce = false;
+                    trayMenuStage.hide();   // 点到别处自动收起
+                }
+            });
+            menu.applyCss();
+            menu.layout();
+            trayMenuW = Math.max(60, menu.prefWidth(-1));
+            trayMenuH = Math.max(40, menu.prefHeight(-1));
+        }
+        trayMenuFocusedOnce = false;
+
+        // 用 JavaFX 自己的逻辑屏幕坐标取鼠标位置（AWT 是物理像素，缩放后会对不上）
+        javafx.scene.robot.Robot robot = new javafx.scene.robot.Robot();
+        double mx = robot.getMouseX();
+        double my = robot.getMouseY();
+        javafx.stage.Screen scr = javafx.stage.Screen.getPrimary();
+        for (javafx.stage.Screen s : javafx.stage.Screen.getScreens()) {
+            if (s.getBounds().contains(mx, my)) { scr = s; break; }
+        }
+        javafx.geometry.Rectangle2D vb = scr.getVisualBounds();
+        double x = mx - 12;
+        double y = my - trayMenuH - 12;          // 默认弹在鼠标（托盘图标）上方
+        if (y < vb.getMinY() + 4) y = my + 12;   // 上方放不下就翻到下方
+        x = Math.max(vb.getMinX() + 4, Math.min(x, vb.getMaxX() - trayMenuW - 4));
+        y = Math.max(vb.getMinY() + 4, Math.min(y, vb.getMaxY() - trayMenuH - 4));
+        // 必须在 show() 之前定位：新 Stage 默认居中，show 后再设会被初始定位覆盖
+        trayMenuStage.setX(x);
+        trayMenuStage.setY(y);
+        trayMenuStage.show();
+        trayMenuStage.toFront();
+        trayMenuStage.requestFocus();
+    }
+
+    private Button trayMenuBtn(String text) {
+        Button b = new Button(text);
+        b.setMaxWidth(Double.MAX_VALUE);
+        b.setAlignment(Pos.CENTER_LEFT);
+        String base = "-fx-background-color: transparent; -fx-text-fill: #e8f1f5;"
+                + "-fx-font-size: 13px; -fx-padding: 8 16; -fx-background-radius: 8;";
+        String hover = "-fx-background-color: rgba(45, 212, 191, 0.24); -fx-text-fill: #ffffff;"
+                + "-fx-font-size: 13px; -fx-padding: 8 16; -fx-background-radius: 8;";
+        b.setStyle(base);
+        b.setOnMouseEntered(e -> b.setStyle(hover));
+        b.setOnMouseExited(e -> b.setStyle(base));
+        return b;
+    }
+
+    /** JavaFX Image → AWT Image（托盘图标；不依赖 javafx.swing 模块） */
+    private static java.awt.Image toAwtImage(Image fx) {
+        if (fx == null) return null;
+        int w = (int) Math.max(1, fx.getWidth());
+        int h = (int) Math.max(1, fx.getHeight());
+        java.awt.image.BufferedImage bi = new java.awt.image.BufferedImage(w, h,
+                java.awt.image.BufferedImage.TYPE_INT_ARGB);
+        PixelReader pr = fx.getPixelReader();
+        if (pr == null) return null;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) bi.setRGB(x, y, pr.getArgb(x, y));
+        return bi;
+    }
+
+    private void showMainWindow() {
+        if (mainStage == null) return;
+        if (!mainStage.isShowing()) mainStage.show();
+        mainStage.setIconified(false);
+        mainStage.toFront();
+        mainStage.requestFocus();
+    }
+
+    /* ==================== 全局搜索面板（Ctrl+K） ==================== */
+
+    private void installSearch(Scene scene) {
+        if (!searchKeysInstalled) {
+            searchKeysInstalled = true;
+            scene.addEventFilter(javafx.scene.input.KeyEvent.KEY_PRESSED, e -> {
+                if (e.isControlDown() && e.getCode() == javafx.scene.input.KeyCode.K) {
+                    e.consume();
+                    toggleSearch();
+                } else if (gsLayer != null && gsLayer.isVisible()) {
+                    if (e.getCode() == javafx.scene.input.KeyCode.ESCAPE) { e.consume(); hideSearch(); }
+                    else if (e.getCode() == javafx.scene.input.KeyCode.ENTER) { e.consume(); runSearchHit(); }
+                }
+            });
+        }
+        if (rootPane == null) return;
+        if (gsLayer != null && rootPane.getChildren().contains(gsLayer)) return;
+        gsField = new TextField();
+        gsField.setPromptText("搜索页面、版本或功能…（Enter 打开，Esc 关闭）");
+        gsField.getStyleClass().add("dark-box");
+        gsField.setMinWidth(0);   // 输入框默认最小宽度会超过面板宽度，必须归零
+        gsList = new ListView<>();
+        gsList.setPrefHeight(320);
+        gsList.setMinWidth(0);    // 同上：ListView 默认最小宽度会把 VBox 撑出面板
+        gsList.setPrefWidth(548);
+        Label gsEmpty = new Label("输入关键词开始搜索");
+        gsEmpty.setStyle("-fx-text-fill: #cbd5dc;");
+        gsList.setPlaceholder(gsEmpty);
+        gsList.setCellFactory(lv -> new ListCell<>() {
+            @Override protected void updateItem(SearchHit h, boolean empty) {
+                super.updateItem(h, empty);
+                if (empty || h == null) { setText(null); return; }
+                setText(h.label() + "   ·  " + h.hint());
+            }
+        });
+        VBox box = new VBox(10, gsField, gsList);
+        box.setMinWidth(0);          // 防止子控件最小宽度反向撑宽面板
+        box.setPrefWidth(580);
+        box.setMaxWidth(580);
+        box.setMaxHeight(Region.USE_PREF_SIZE);   // 高度按内容收缩，不要撑满整窗
+        box.setPadding(new Insets(16));
+        // 实底深色面板：不能用 .card（该样式本身无底色，靠运行时玻璃图，会让下层页面文字透出来）
+        box.setStyle("-fx-background-color: rgba(13, 28, 38, 0.96);"
+                + "-fx-background-radius: 16;"
+                + "-fx-border-color: rgba(45, 212, 191, 0.45);"
+                + "-fx-border-width: 1;"
+                + "-fx-border-radius: 16;"
+                + "-fx-effect: dropshadow(gaussian, rgba(0, 0, 0, 0.45), 20, 0.2, 0, 8);");
+        StackPane.setAlignment(box, Pos.TOP_CENTER);
+        StackPane.setMargin(box, new Insets(110, 0, 0, 0));
+        gsLayer = new StackPane(box);
+        gsLayer.setStyle("-fx-background-color: rgba(0, 0, 0, 0.35);");
+        gsLayer.setOnMousePressed(e -> { if (e.getTarget() == gsLayer) hideSearch(); });
+        gsLayer.setVisible(false);
+        gsLayer.setManaged(false);
+        rootPane.getChildren().add(gsLayer);
+        gsField.textProperty().addListener((o, a, b) -> updateSearch(b));
+        gsField.setOnAction(e -> runSearchHit());
+        gsList.setOnMouseClicked(e -> { if (e.getClickCount() == 1) runSearchHit(); });
+    }
+
+    private void toggleSearch() {
+        if (gsLayer == null) return;
+        if (gsLayer.isVisible()) { hideSearch(); return; }
+        gsLayer.setVisible(true);
+        gsLayer.setManaged(true);
+        gsField.clear();
+        updateSearch("");
+        gsField.requestFocus();
+    }
+
+    private void hideSearch() {
+        if (gsLayer == null) return;
+        gsLayer.setVisible(false);
+        gsLayer.setManaged(false);
+    }
+
+    private void runSearchHit() {
+        SearchHit h = gsList == null ? null : gsList.getSelectionModel().getSelectedItem();
+        if (h == null) return;
+        hideSearch();
+        h.action().run();
+    }
+
+    private void updateSearch(String q) {
+        if (gsList == null) return;
+        String s = q == null ? "" : q.trim().toLowerCase(Locale.ROOT);
+        List<SearchHit> hits = new ArrayList<>();
+        for (SearchHit h : buildSearchHits()) {
+            if (s.isEmpty() || h.label().toLowerCase(Locale.ROOT).contains(s)
+                    || h.hint().toLowerCase(Locale.ROOT).contains(s)) hits.add(h);
+            if (hits.size() >= 60) break;
+        }
+        gsList.getItems().setAll(hits);
+        if (!hits.isEmpty()) gsList.getSelectionModel().selectFirst();
+    }
+
+    private List<SearchHit> buildSearchHits() {
+        List<SearchHit> hits = new ArrayList<>();
+        hits.add(new SearchHit("首页", "页面", () -> showPage(homePage, "首页")));
+        hits.add(new SearchHit("下载", "页面", () -> showPage(downloadPage, "下载")));
+        hits.add(new SearchHit("联机", "页面", () -> showPage(frpHubPage, "联机")));
+        hits.add(new SearchHit("截图", "页面", () -> showPage(shotsPage, "截图")));
+        hits.add(new SearchHit("皮肤", "页面", () -> showPage(skinPage, "皮肤")));
+        hits.add(new SearchHit("设置", "页面", () -> showPage(settingsPage, "设置")));
+        hits.add(new SearchHit("日志", "页面", () -> showPage(logsPage, "日志")));
+        hits.add(new SearchHit("版本管理", "页面", () -> showPage(verSelPage, "版本管理")));
+        hits.add(new SearchHit("导入整合包", "功能", () -> onImportModpack(gsLayer)));
+        hits.add(new SearchHit("打开游戏目录", "功能", () -> {
+            try { Desktop.getDesktop().open(mc.gameDir.toFile()); } catch (Exception ignored) { }
+        }));
+        hits.add(new SearchHit("检查启动器更新", "功能", () -> pool.submit(() -> {
+            try {
+                UpdateChecker.Latest l = UpdateChecker.check(Launcher.VERSION);
+                Platform.runLater(() -> {
+                    if (l == null) showUpdateDialog("已是最新版本", "v" + Launcher.VERSION,
+                            "当前已是最新版本，无需更新。", null);
+                    else showUpdateFoundDialog(l);
+                });
+            } catch (Exception ex) {
+                Platform.runLater(() -> showUpdateDialog("检查更新失败", "网络不通或仓库不可达",
+                        ex.getMessage(), null));
+            }
+        })));
+        for (String id : mc.getInstalled()) {
+            hits.add(new SearchHit(id, "已安装版本", () -> {
+                refreshInstalled();
+                installedVerBox.getSelectionModel().select(id);
+                showPage(homePage, "首页");
+                showToast("已选择版本：" + id, false);
+            }));
+        }
+        return hits;
+    }
+
     /* ==================== 语言即时切换（重建 UI，无需重启） ==================== */
 
     /** 切换界面语言：加载语言包 → 存配置 → 立即重建全部界面并恢复当前页 */
@@ -3357,6 +3867,7 @@ public final class App extends Application {
 
         adaptiveTextStyles.clear();   // 旧树的文字接管记录作废
         mainScene.setRoot(root);      // 同一 Scene 换根：CSS/诊断过滤器/滚轮加速/拖入安装全部保留
+        installSearch(mainScene);     // 新根上重建搜索面板（快捷键过滤器不重复注册）
 
         loadConfig();                 // 配置回填新控件 + 背景图重新应用到新 bgLayer
         refreshInstalled();           // 版本列表回填并恢复选中
@@ -3904,6 +4415,7 @@ public final class App extends Application {
 
     /** 下载开始：弹出悬浮球 + 启动刷新定时器 */
     private void onDownloadStart(String title) {
+        lastDownloadTitle = title;
         mc.monitor.begin(title);
         dlListCount = -1;
         dlSig = -1;
@@ -3925,6 +4437,22 @@ public final class App extends Application {
         refreshDownload();
         syncDlTicker();
         ballAutoHide.playFromStart();   // 6 秒后收球，避免长期挡住画面
+        boolean autoClose = exitAfterDownload
+                && mc.monitor.phase() == MinecraftService.Phase.DONE;
+        exitAfterDownload = false;
+        if (trayIcon != null) {
+            try {
+                String msg = lastDownloadTitle.isBlank() ? "下载任务已结束" : lastDownloadTitle;
+                if (autoClose) msg += "；启动器即将自动关闭";
+                trayIcon.displayMessage(autoClose ? "下载完成" : "下载结束", msg,
+                        java.awt.TrayIcon.MessageType.INFO);
+            } catch (Exception ignored) { }
+        }
+        if (autoClose) {
+            PauseTransition close = new PauseTransition(Duration.millis(2500));
+            close.setOnFinished(e -> shutdownLauncher());
+            close.play();
+        }
     }
 
     /** 取消下载后删除本次会话下载的文件（后台删除，避免卡界面） */
@@ -4653,6 +5181,180 @@ public final class App extends Application {
                 : "添加 " + ok + "/" + files.size() + " 个；失败：" + errs);
     }
 
+    /* ==================== 模组体检（缺失依赖 / 加载器不匹配 / 重复版本） ==================== */
+
+    /** 单个 jar 的 Mod 元数据 */
+    private static final class JarMeta {
+        String id = "", version = "", loader = "";
+        final java.util.Set<String> requires = new java.util.LinkedHashSet<>();
+    }
+
+    /** 游戏/加载器自身，不算前置依赖 */
+    private static final java.util.Set<String> SKIP_DEPS = java.util.Set.of(
+            "minecraft", "java", "fabricloader", "forge", "neoforge", "quilt_loader");
+
+    private void onModCheck() {
+        Path dir = effectiveModsDir();
+        String verId = currentVersionId();
+        showToast("正在体检 mods…", false);
+        pool.submit(() -> {
+            String report;
+            try {
+                report = buildModReport(dir, verId);
+            } catch (Exception ex) {
+                report = "体检失败：" + ex;
+            }
+            String r = report;
+            Platform.runLater(() -> showModCheckReport(r));
+        });
+    }
+
+    private String buildModReport(Path dir, String verId) {
+        List<MinecraftService.ModEntry> mods = mc.listMods(dir);
+        if (mods.isEmpty()) return "mods 目录为空，没有可体检的内容。\n目录：" + dir;
+        String verLoader = verId == null ? "" : mc.getVersionLoader(verId);
+        Map<String, JarMeta> byId = new LinkedHashMap<>();
+        Map<String, String> idToFile = new LinkedHashMap<>();
+        List<String> dup = new ArrayList<>();
+        List<String> mismatch = new ArrayList<>();
+        List<String> missing = new ArrayList<>();
+        List<String> unknown = new ArrayList<>();
+        for (MinecraftService.ModEntry m : mods) {
+            Path f = dir.resolve(m.fileName());
+            JarMeta jm;
+            try {
+                jm = readJarMeta(f);
+            } catch (Exception ex) {
+                unknown.add(m.fileName() + "（读取失败：" + ex.getMessage() + "）");
+                continue;
+            }
+            if (jm == null) { unknown.add(m.fileName()); continue; }
+            JarMeta prev = byId.get(jm.id);
+            if (prev == null) {
+                byId.put(jm.id, jm);
+                idToFile.put(jm.id, m.fileName());
+            } else if (!prev.version.equals(jm.version)) {
+                dup.add(jm.id + "：" + idToFile.get(jm.id) + "（" + prev.version
+                        + "）与 " + m.fileName() + "（" + jm.version + "）");
+            }
+            if (!verLoader.isBlank() && !jm.loader.isBlank() && !loaderMatches(verLoader, jm.loader))
+                mismatch.add(m.fileName() + " 是 " + jm.loader + " 模组，当前版本加载器是 " + verLoader);
+        }
+        for (JarMeta jm : byId.values()) {
+            for (String dep : jm.requires) {
+                if (!byId.containsKey(dep)) missing.add(idToFile.get(jm.id) + " 需要 " + dep + "（未找到）");
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("目录：").append(dir).append('\n');
+        sb.append("版本：").append(verId == null ? "-" : verId)
+                .append("（").append(verLoader.isBlank() ? "原版 / 未识别加载器" : verLoader).append("）\n");
+        sb.append("共 ").append(mods.size()).append(" 个文件\n\n");
+        if (missing.isEmpty() && dup.isEmpty() && mismatch.isEmpty())
+            sb.append("未发现明显问题。\n\n");
+        if (!missing.isEmpty()) {
+            sb.append("【缺失前置依赖】\n");
+            for (String s : missing) sb.append("  · ").append(s).append('\n');
+            sb.append('\n');
+        }
+        if (!dup.isEmpty()) {
+            sb.append("【重复 Mod（同一 id 多个版本）】\n");
+            for (String s : dup) sb.append("  · ").append(s).append('\n');
+            sb.append('\n');
+        }
+        if (!mismatch.isEmpty()) {
+            sb.append("【加载器不匹配】\n");
+            for (String s : mismatch) sb.append("  · ").append(s).append('\n');
+            sb.append('\n');
+        }
+        if (!unknown.isEmpty()) {
+            sb.append("【无法识别的 jar（不是标准 Mod 或结构特殊）】\n");
+            for (int i = 0; i < Math.min(10, unknown.size()); i++)
+                sb.append("  · ").append(unknown.get(i)).append('\n');
+            if (unknown.size() > 10) sb.append("  … 另有 ").append(unknown.size() - 10).append(" 个\n");
+        }
+        return sb.toString();
+    }
+
+    /** 读 jar 内 fabric.mod.json 或 mods.toml；不是 Mod 返回 null */
+    private JarMeta readJarMeta(Path jar) throws Exception {
+        if (!jar.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".jar")) return null;
+        try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(jar.toFile())) {
+            var fe = zf.getEntry("fabric.mod.json");
+            if (fe != null) {
+                var root = mapper.readTree(zf.getInputStream(fe));
+                JarMeta jm = new JarMeta();
+                jm.id = root.path("id").asText("");
+                jm.version = root.path("version").asText("");
+                jm.loader = "fabric";
+                var deps = root.path("depends");
+                if (deps.isObject()) {
+                    var it = deps.fieldNames();
+                    while (it.hasNext()) {
+                        String k = it.next();
+                        if (!SKIP_DEPS.contains(k)) jm.requires.add(k);
+                    }
+                }
+                return jm.id.isBlank() ? null : jm;
+            }
+            var ne = zf.getEntry("META-INF/neoforge.mods.toml");
+            var te = zf.getEntry("META-INF/mods.toml");
+            var entry = ne != null ? ne : te;
+            if (entry == null) return null;
+            String toml = new String(zf.getInputStream(entry).readAllBytes(), StandardCharsets.UTF_8);
+            JarMeta jm = new JarMeta();
+            jm.loader = ne != null ? "neoforge" : "forge";
+            String section = "";
+            for (String raw : toml.split("\\R")) {
+                String line = raw.trim();
+                if (line.isEmpty() || line.startsWith("#")) continue;
+                if (line.startsWith("[")) { section = line; continue; }
+                if ("[[mods]]".equals(section)) {
+                    if (jm.id.isBlank() && line.startsWith("modId")) jm.id = tomlValue(line);
+                    else if (jm.version.isBlank() && line.startsWith("version")) jm.version = tomlValue(line);
+                } else if (section.startsWith("[[dependencies.") && line.startsWith("modId")) {
+                    String dep = tomlValue(line);
+                    if (!dep.isBlank() && !SKIP_DEPS.contains(dep)) jm.requires.add(dep);
+                }
+            }
+            return jm.id.isBlank() ? null : jm;
+        }
+    }
+
+    private static String tomlValue(String line) {
+        int i = line.indexOf('=');
+        return i < 0 ? "" : line.substring(i + 1).trim().replace("\"", "");
+    }
+
+    private static boolean loaderMatches(String verLoader, String jarLoader) {
+        String v = verLoader.toLowerCase(Locale.ROOT);
+        String j = jarLoader.toLowerCase(Locale.ROOT);
+        if (v.equals(j)) return true;
+        return v.equals("quilt") && j.equals("fabric");   // Quilt 兼容 Fabric 模组
+    }
+
+    /** 体检报告弹窗（只读文本 + 关闭） */
+    private void showModCheckReport(String report) {
+        Stage st = new Stage();
+        st.initOwner(mainStage);
+        st.initModality(Modality.APPLICATION_MODAL);
+        st.setTitle("模组体检结果");
+        TextArea ta = new TextArea(report);
+        ta.setEditable(false);
+        ta.setWrapText(true);
+        ta.setPrefRowCount(18);
+        Button close = new Button("关闭");
+        close.getStyleClass().add("accent-btn");
+        close.setOnAction(e -> st.close());
+        VBox box = new VBox(12, ta, close);
+        box.setPadding(new Insets(16));
+        box.getStyleClass().add("panel");
+        Scene sc = new Scene(box, 660, 500);
+        if (mainScene != null) sc.getStylesheets().setAll(mainScene.getStylesheets());
+        st.setScene(sc);
+        st.show();
+    }
+
     /* ==================== 拖拽 .jar / 整合包压缩包自动安装 ==================== */
 
     /** 把 .jar 或整合包压缩包（.mrpack/.zip）拖到窗口任意位置，自动安装。 */
@@ -5375,7 +6077,10 @@ public final class App extends Application {
         Button updBtn = new Button("检查更新");
         updBtn.getStyleClass().add("ghost-btn");
         updBtn.setOnAction(e -> onCheckModUpdates());
-        HBox modActions = new HBox(10, addBtn, toggleBtn, delBtn, openBtn, updBtn);
+        Button checkBtn = new Button("模组体检");
+        checkBtn.getStyleClass().add("ghost-btn");
+        checkBtn.setOnAction(e -> onModCheck());
+        HBox modActions = new HBox(10, addBtn, toggleBtn, delBtn, openBtn, updBtn, checkBtn);
         modActions.setAlignment(Pos.CENTER_LEFT);
         modStatus = new Label("");
         modStatus.getStyleClass().addAll("muted", "small");
@@ -9109,6 +9814,13 @@ public final class App extends Application {
 
     /** 统一退出清理（关闭按钮 / 系统关闭 / 「退出启动器」模式共用）。清理全放后台线程做，FX 线程绝不阻塞 */
     private void shutdownLauncher() {
+        if (trayMenuStage != null) {
+            try { trayMenuStage.hide(); } catch (Exception ignored) { }
+        }
+        if (trayIcon != null) {
+            try { java.awt.SystemTray.getSystemTray().remove(trayIcon); } catch (Exception ignored) { }
+            trayIcon = null;
+        }
         saveConfig();
         stopBgMusic();
         if (smtc != null) { smtc.dispose(); smtc = null; }
@@ -10239,6 +10951,8 @@ public final class App extends Application {
     /* ==================== 杂项 ==================== */
         private void onDeleteVersion(String id) {
         if (id == null || id.isBlank()) { statusLabel.setText("没有可删除的版本"); return; }
+        log("请求删除版本：" + id);
+        Launcher.diag("delete request: " + id + " dir=" + mc.gameDir.resolve("versions").resolve(id));
         if (!confirmWarning("即将删除版本 " + id + "：\nversions\\" + id
                 + " 目录将被永久删除（存档和 mods 不受影响），是否确定？")) return;
         statusLabel.setText("正在删除 " + id + "…");
@@ -10246,14 +10960,20 @@ public final class App extends Application {
             try {
                 mc.deleteVersion(id);
                 log("版本已删除：" + id);
+                Launcher.diag("delete ok: " + id);
                 Platform.runLater(() -> {
                     refreshInstalled();
                     refreshVerSelPage();   // 版本选择页同步移除该行
                     statusLabel.setText("已删除：" + id);
+                    showToast("已删除版本：" + id, false);
                 });
             } catch (Exception ex) {
                 log("删除版本失败：" + ex.getMessage());
-                Platform.runLater(() -> statusLabel.setText("删除失败：" + ex.getMessage()));
+                Launcher.diag("delete fail: " + id + " -> " + ex);
+                Platform.runLater(() -> {
+                    statusLabel.setText("删除失败：" + ex.getMessage());
+                    showToast("删除失败：" + ex.getMessage(), true);
+                });
             }
         });
     }

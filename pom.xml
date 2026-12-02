@@ -4,7 +4,7 @@
 
     <groupId>com.deepslate</groupId>
     <artifactId>yhcl</artifactId>
-    <version>0.1.7beta</version>
+    <version>0.1.8beta</version>
 
     <properties>
         <maven.compiler.release>21</maven.compiler.release>
