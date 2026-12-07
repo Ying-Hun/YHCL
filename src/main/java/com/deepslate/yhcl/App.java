@@ -148,6 +148,8 @@ public final class App extends Application {
     private int minMemMB = 1024;  // MC 所需最低内存
     private int maxMemMB = 16384; // 可调上限 = 本机物理内存（向下取整到 256 的倍数）
     private ComboBox<String> installedVerBox;
+    /** 上次选择的游戏版本 id：持久化到 config.json，下次启动自动选中 */
+    private String lastVersionId = "";
     private CheckBox autoJavaBox;
     /** 设置页滚动容器（全局搜索定位设置项时滚动用） */
     private ScrollPane settingsScroll;
@@ -237,6 +239,24 @@ public final class App extends Application {
     private Label detailTitle, detailType, detailTime, detailJava, detailSize, detailInstalled, detailStatus;
     private ToggleButton loaderVanilla, loaderForge, loaderNeo, loaderFabric;
     private ComboBox<String> loaderVerCombo;
+    /** 选 Fabric 时显示：Fabric API 安装选项（不安装 / 自动最新 / 具体版本） */
+    private VBox detailFabricApiRow;
+    private ComboBox<String> detailFabricApiCombo;
+    /** 有可用 Fabric API 但用户选「不安装」时的红字警告 */
+    private Label detailFabricApiWarn;
+    private List<MinecraftService.ModVersion> detailFabricApiVersions = List.of();
+    private List<MinecraftService.ModVersion> detailFabricApiAll = List.of();
+    private boolean detailFabricApiLoaded;   // 版本名单已拉到（空列表 = 该 MC 版本无 Fabric API）
+    private boolean detailFabricApiFailed;   // 版本名单拉取失败（退回「不安装/自动最新」）
+    private long detailFabricApiSeq;
+    private String detailFabricApiMcVer;   // 当前列表对应的 MC 版本
+    /** 选 Forge 且该版本有 OptiFine 时显示：OptiFine 安装选项 */
+    private VBox detailOptiFineRow;
+    private ComboBox<String> detailOptiFineCombo;
+    private List<String> detailOptiFineVersions = List.of();
+    /** OptiFine label → 兼容的最高 Forge 版本（"" = 旧版任意，null = 不兼容） */
+    private Map<String, String> detailOptiFineCompat = Map.of();
+    private String detailOptiFineMcVer;
     private Button detailBack, detailInstallBtn;
     private ProgressBar detailProg;
     /** 加载器版本列表缓存：key = kind|mcVer，30 分钟内直接复用；future 同键并发去重 */
@@ -464,13 +484,12 @@ public final class App extends Application {
     private int modDlCurPage = 1;        // 当前页码（1 起）
     private long modDlTotal;             // 搜索命中总数（分页用）
     private long modDlSeq;               // 搜索请求序号（丢弃过期响应）
-    private boolean modDlLoaded;         // 首次加载完成后再切页不重放加载动画
     private static final int MOD_PAGE_SIZE = 30;   // 每页条数（与旧版单次加载条数一致）
     private Label modDlTargetTip;
     private Button modDlBrowseBtn;
     /* ---- 下载子模块：整合包 / 光影 / 材质包（共用一套构建逻辑） ---- */
-    private PackDl packModpack, packShader, packRes;
-    private ToggleButton dlHubTabPack, dlHubTabShader, dlHubTabRes, dlHubTabFav;
+    private PackDl packModpack, packShader, packRes, packData;
+    private ToggleButton dlHubTabPack, dlHubTabShader, dlHubTabRes, dlHubTabData, dlHubTabFav;
     private List<String> mcVerIds = List.of();   // 游戏版本清单缓存（填进各子模块版本下拉）
 
     /* ---- 版本设置页（单版本独立设置 + Mod 管理） ---- */
@@ -655,6 +674,8 @@ public final class App extends Application {
         packShader.page = buildPackDownload(packShader);
         packRes = new PackDl("resourcepack", "材质包", "resourcepacks");
         packRes.page = buildPackDownload(packRes);
+        packData = new PackDl("datapack", "数据包", "datapacks");
+        packData.page = buildPackDownload(packData);
         downloadHubPage = buildDownloadHub();
         verSetPage = buildVerSettings();
         verSelPage = buildVerSelPage();
@@ -3223,7 +3244,19 @@ public final class App extends Application {
 
     /** 内置更新日志（新版本在顶部追加；与 Launcher.VERSION 对齐） */
     private static final String CHANGELOG = """
-            v0.1.10beta（当前）
+            v0.1.11beta（当前）
+            · 新增：崩溃报告分析（游戏异常退出后自动解析最新报告并弹窗给出原因与建议）
+            · 新增：数据包下载（搜索/详情/下载到指定存档的 datapacks）
+            · 新增：Mod / 整合包 / 光影 / 材质包搜索支持中文、英文、拼音互搜（自动翻译后检索）
+            · 新增：OptiFine 安装（以 Forge Mod 方式，仅在当前 Forge 版本兼容时显示可选版本）
+            · 新增：Fabric 安装时可选 Fabric API，只列出与所选 Fabric Loader 兼容的版本
+            · 新增：Fabric API 有可用版本但选择「不安装」时显示醒目红色提醒
+            · 修复：不支持 NeoForge 的版本不再显示 NeoForge（Forge / Fabric 同理由真实版本列表决定）
+            · 修复：Fabric API 兼容性检测下载整包 jar 过慢导致一直「加载中」
+            · 修复：原版安装方式下残留的加载器版本下拉框与附加选项
+            · 优化：记住上次选择的游戏版本，下次启动自动选中
+
+            v0.1.10beta
             · 新增：存档页按版本分组，卡片式下拉展开/收起（全局存档单独一组）
             · 新增：皮肤 3D 预览支持 Alex 细手臂模型（自动识别 slim 皮肤）
             · 修复：从版本详情「返回列表」后无法切换下载模块其他 Tab
@@ -3855,6 +3888,8 @@ public final class App extends Application {
         packShader.page = buildPackDownload(packShader);
         packRes = new PackDl("resourcepack", "材质包", "resourcepacks");
         packRes.page = buildPackDownload(packRes);
+        packData = new PackDl("datapack", "数据包", "datapacks");
+        packData.page = buildPackDownload(packData);
         downloadHubPage = buildDownloadHub();
         verSetPage = buildVerSettings();
         verSelPage = buildVerSelPage();
@@ -4759,7 +4794,13 @@ public final class App extends Application {
             }
         });
         installedVerBox.getSelectionModel().selectedItemProperty()
-                .addListener((ob, o, n) -> updateSelLabel());
+                .addListener((ob, o, n) -> {
+                    if (n != null && !n.equals(lastVersionId)) {
+                        lastVersionId = n;   // 记住选择，下次启动自动选中
+                        saveConfig();
+                    }
+                    updateSelLabel();
+                });
         // 版本选择 / 版本设置：两个静态按钮，内容点进二级菜单后才出现
         verSelBtn = new Button(I18n.t("版本选择"));
         verSelBtn.getStyleClass().addAll("ghost-btn", "ring");
@@ -5868,15 +5909,18 @@ public final class App extends Application {
         dlHubTabPack = chipBtn("整合包", tabG, false);
         dlHubTabShader = chipBtn("光影", tabG, false);
         dlHubTabRes = chipBtn("材质包", tabG, false);
+        dlHubTabData = chipBtn("数据包", tabG, false);
         dlHubTabFav = chipBtn("收藏", tabG, false);
         dlHubTabVers.setOnAction(e -> switchDownloadHubTab("versions"));
         dlHubTabMods.setOnAction(e -> switchDownloadHubTab("mods"));
         dlHubTabPack.setOnAction(e -> switchDownloadHubTab("modpack"));
         dlHubTabShader.setOnAction(e -> switchDownloadHubTab("shader"));
         dlHubTabRes.setOnAction(e -> switchDownloadHubTab("resourcepack"));
+        dlHubTabData.setOnAction(e -> switchDownloadHubTab("datapack"));
         dlHubTabFav.setOnAction(e -> switchDownloadHubTab("favorites"));
 
-        HBox tabs = new HBox(10, dlHubTabVers, dlHubTabMods, dlHubTabPack, dlHubTabShader, dlHubTabRes, dlHubTabFav);
+        HBox tabs = new HBox(10, dlHubTabVers, dlHubTabMods, dlHubTabPack, dlHubTabShader, dlHubTabRes,
+                dlHubTabData, dlHubTabFav);
         tabs.setAlignment(Pos.CENTER_LEFT);
 
         // 内容容器（StackPane：哪个子页 Tab 被选中就显示哪个）
@@ -6422,7 +6466,7 @@ public final class App extends Application {
         /* ---- 搜索行（PCL2 风格：大搜索框 + 搜索按钮） ---- */
         modDlSearch = new TextField();
         modDlSearch.getStyleClass().add("dark-box");
-        modDlSearch.setPromptText("搜索 Mod，回车或点「搜索」；留空查看热门");
+        modDlSearch.setPromptText("搜索 Mod（中文/英文/拼音自动翻译），回车或点「搜索」；留空查看热门");
         modDlSearch.setOnAction(e -> onModSearch());
 
         Button searchBtn = new Button("搜索");
@@ -6552,8 +6596,8 @@ public final class App extends Application {
 
     /** 整合包/光影/材质包子模块的状态与控件（三页共用一套构建逻辑，kind 区分搜索类型与安装目录） */
     private static final class PackDl {
-        final String kind;      // Modrinth project_type：modpack | shader | resourcepack
-        final String label;     // 展示名：整合包 / 光影 / 材质包
+        final String kind;      // Modrinth project_type：modpack | shader | resourcepack | datapack
+        final String label;     // 展示名：整合包 / 光影 / 材质包 / 数据包
         final String dirName;   // 安装目录名（shaderpacks / resourcepacks）；null = 整合包（安装成版本）
         VBox page;
         TextField search;
@@ -6563,7 +6607,7 @@ public final class App extends Application {
         HBox pageBar, filterRow;
         ScrollPane scroll;
         List<Node> targetNodes = List.of();   // 「下载到」控件组（进二级页时临时搬走）
-        boolean loaded;                       // 首次加载完成后再切页不在已有内容上重放动画
+        final Map<String, Path> worlds = new LinkedHashMap<>();   // 数据包：存档显示名 → 存档目录
         int curPage = 1;
         long total, seq;
         boolean verQuiet;
@@ -6579,6 +6623,7 @@ public final class App extends Application {
         return switch (kind) {
             case "shader" -> packShader;
             case "resourcepack" -> packRes;
+            case "datapack" -> packData;
             default -> packModpack;
         };
     }
@@ -6592,13 +6637,14 @@ public final class App extends Application {
         syncMcLoading();   // 切子页：上一子页的加载动画隐藏，当前子页的在等任务继续显示
         ensureMcVersionChoices();
         applyMcVerChoices(mcVerIds);
+        if ("datapack".equals(st.kind)) refreshDatapackWorlds(st);   // 数据包要选存档
         Platform.runLater(() -> loadPackPage(st));   // 点开子模块就自动检索（与 Mod 下载页一致）
     }
 
     /** 把游戏版本清单填进整合包/光影/材质包的版本下拉（保留用户当前值） */
     private void applyMcVerChoices(List<String> ids) {
         if (ids == null || ids.isEmpty()) return;
-        for (PackDl st : new PackDl[] { packModpack, packShader, packRes }) {
+        for (PackDl st : new PackDl[] { packModpack, packShader, packRes, packData }) {
             if (st == null || st.mcVer == null) continue;
             st.verQuiet = true;
             String cur = st.mcVer.getValue();
@@ -6609,12 +6655,39 @@ public final class App extends Application {
         }
     }
 
+    /** 数据包下载页：扫描全部存档（全局 + 各版本 saves），填充「下载到存档」下拉 */
+    private void refreshDatapackWorlds(PackDl st) {
+        Map<String, Path> worlds = new LinkedHashMap<>();
+        Path global = mc.gameDir.resolve("saves");
+        for (Path root : savesDirs()) {
+            File[] fs = root.toFile().listFiles();
+            if (fs == null) continue;
+            for (File w : fs) {
+                if (!w.isDirectory() || !new File(w, "level.dat").isFile()) continue;
+                String group = root.equals(global) ? "全局"
+                        : (root.getParent() != null ? root.getParent().getFileName().toString() : "");
+                String label = group + " / " + w.getName();
+                String key = label;
+                int n = 2;
+                while (worlds.containsKey(key)) key = label + " (" + (n++) + ")";
+                worlds.put(key, w.toPath());
+            }
+        }
+        st.worlds.clear();
+        st.worlds.putAll(worlds);
+        String keep = st.targetVer.getValue();
+        st.targetVer.getItems().setAll(worlds.keySet());
+        if (keep != null && worlds.containsKey(keep)) st.targetVer.setValue(keep);
+        else if (!worlds.isEmpty()) st.targetVer.setValue(worlds.keySet().iterator().next());
+        else st.targetVer.setPromptText("没有存档，请先创建存档");
+    }
+
     /** 整合包/光影/材质包子模块页：搜索 + 版本/排序过滤 + 结果卡片 + 分页 */
     private VBox buildPackDownload(PackDl st) {
         /* ---- 搜索行 ---- */
         st.search = new TextField();
         st.search.getStyleClass().add("dark-box");
-        st.search.setPromptText("搜索" + st.label + "，回车或点「搜索」；留空查看热门");
+        st.search.setPromptText("搜索" + st.label + "（中文/英文/拼音自动翻译），回车或点「搜索」；留空查看热门");
         st.search.setOnAction(e -> onPackSearch(st));
 
         Button searchBtn = new Button("搜索");
@@ -6653,7 +6726,31 @@ public final class App extends Application {
         st.sort.setMinWidth(Region.USE_PREF_SIZE);
         st.sort.valueProperty().addListener((o, a, b) -> onPackSearch(st));
 
-        if (st.dirName != null) {
+        if ("datapack".equals(st.kind)) {
+            Label targetTip = new Label("下载到存档");
+            targetTip.getStyleClass().addAll("muted", "small");
+            targetTip.setMinWidth(Region.USE_PREF_SIZE);
+            st.targetVer = new ComboBox<>();
+            st.targetVer.setPromptText("没有存档，请先创建存档");
+            st.targetVer.getStyleClass().addAll("dark-box", "filter-combo");
+            st.targetVer.setEditable(false);
+            st.targetVer.setPrefWidth(230);
+            Button browseBtn = new Button("打开数据包目录");
+            browseBtn.getStyleClass().add("ghost-btn");
+            browseBtn.setMinWidth(Region.USE_PREF_SIZE);
+            browseBtn.setOnAction(e -> {
+                try {
+                    Path w = st.worlds.get(st.targetVer.getValue());
+                    Path dir = w != null ? w.resolve("datapacks") : mc.gameDir.resolve("saves");
+                    Files.createDirectories(dir);
+                    Desktop.getDesktop().open(dir.toFile());
+                } catch (Exception ex) {
+                    showToast("打开目录失败", true);
+                }
+            });
+            st.filterRow = new HBox(8, verCap, st.mcVer, sortCap, st.sort, targetTip, st.targetVer, browseBtn);
+            st.targetNodes = List.of(targetTip, st.targetVer, browseBtn);
+        } else if (st.dirName != null) {
             Label targetTip = new Label("下载到");
             targetTip.getStyleClass().addAll("muted", "small");
             targetTip.setMinWidth(Region.USE_PREF_SIZE);
@@ -6721,7 +6818,8 @@ public final class App extends Application {
         String mcVer = st.mcVer == null ? "" : st.mcVer.getValue();
         if (mcVer != null && (mcVer.isBlank() || "全部".equals(mcVer) || "正在加载".equals(mcVer))) mcVer = null;
         String sort = st.sort == null ? "" : st.sort.getValue();
-        boolean searching = q != null && !q.isBlank();
+        String rawQ = q == null ? "" : q.trim();
+        boolean searching = !rawQ.isBlank();
         // 搜索时不用热度排序：按名称与搜索词的接近度排序（API 取回按 relevance，页内再按名称接近度重排）
         String index = searching ? "relevance"
                 : "热度".equals(sort) ? "downloads"
@@ -6731,37 +6829,63 @@ public final class App extends Application {
         long seq = ++st.seq;
         st.status.setText("正在加载第 " + st.curPage + " 页…");
         st.status.setStyle("-fx-text-fill: #9eb4be;");
-        // 已有内容时（切回本页触发的自动刷新）不再重放动画，只静默刷新
-        final boolean showAnim = !st.loaded;
-        // 以整个列表滚动区为锚点：结果卡片为空时 st.cards 只有一行占位文字，会把动画顶到页面上方
-        if (showAnim) showMcLoading(true, st.page, st.scroll);
         int offset = (st.curPage - 1) * MOD_PAGE_SIZE;
-        mc.searchPacksPage(q, mcVer, st.kind, index, offset, MOD_PAGE_SIZE)
-                .whenComplete((page, ex) -> Platform.runLater(() -> {
-            if (seq != st.seq) return;    // 已发起新搜索/翻页，丢弃过期响应（动画交给最新请求收）
-            if (showAnim) showMcLoading(false, st.page);   // 数据已返回：先收动画，再铺内容
-            st.loaded = true;
-            if (ex != null) {
-                st.status.setText("搜索失败：" + (ex.getCause() == null ? ex.getMessage() : ex.getCause().getMessage()));
-                st.status.setStyle("-fx-text-fill: #ff8a7a;");
-                setPackPlaceholder(st, "搜索失败，请重试");
-                st.pageBar.getChildren().clear();
-                return;
-            }
-            st.total = page.totalHits();
-            List<MinecraftService.ModSearchResult> list = page.items();
-            if (searching) list = sortByTitleMatch(q, list);   // 搜索时按名称与搜索词的接近度排序（近的在前）
-            if (list.isEmpty()) {
-                setPackPlaceholder(st, st.curPage > 1 ? "这一页没有内容，点上一页返回" : "没有找到匹配的" + st.label);
-            } else {
-                st.cards.getChildren().clear();
-                for (MinecraftService.ModSearchResult r : list) st.cards.getChildren().add(modCard(st.kind, r, () -> onPackOpenDetail(st, r)));
-                scheduleGlassApply();   // 新卡片套液态玻璃
-            }
-            buildPackPageBar(st);
-            st.status.setText("共 " + fmtCount(st.total) + " 个" + st.label + " · 第 "
-                    + st.curPage + " / " + packPageCount(st) + " 页");
+        // 新一次检索：先清空旧结果与分页，立刻重放加载动画
+        st.cards.getChildren().clear();
+        st.pageBar.getChildren().clear();
+        showMcLoading(true, st.page, st.scroll);
+        final String fVer = mcVer, fIndex = index;
+        if (!searching) {
+            runPackSearch(st, seq, rawQ, List.of(""), "", fVer, fIndex, offset);
+            return;
+        }
+        // 中文/英文/拼音先自动翻译，再用译文搜索（译文与原文都查，结果合并去重）
+        st.status.setText("正在翻译并搜索…");
+        SearchI18n.planAsync(rawQ).whenComplete((plan, ex) -> Platform.runLater(() -> {
+            if (seq != st.seq) return;   // 已发起新搜索/翻页，丢弃过期翻译
+            SearchI18n.Plan p = plan != null ? plan : new SearchI18n.Plan(List.of(rawQ), "");
+            runPackSearch(st, seq, rawQ, p.queries(), p.note(), fVer, fIndex, offset);
         }));
+    }
+
+    /** 真正发起（可能多查询的）整合包/光影/材质包搜索并渲染结果 */
+    private void runPackSearch(PackDl st, long seq, String rawQ, List<String> queries, String note,
+                               String mcVer, String index, int offset) {
+        boolean searching = !rawQ.isBlank();
+        List<CompletableFuture<MinecraftService.ModSearchPage>> futures = new ArrayList<>();
+        for (String t : queries)
+            futures.add(mc.searchPacksPage(t, mcVer, st.kind, index, offset, MOD_PAGE_SIZE)
+                    .exceptionally(e -> null));
+        CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).whenComplete((v, ex) ->
+            Platform.runLater(() -> {
+                if (seq != st.seq) return;    // 已发起新搜索/翻页，丢弃过期响应（动画交给最新请求收）
+                showMcLoading(false, st.page);   // 数据已返回：先收动画，再铺内容
+                List<MinecraftService.ModSearchPage> pages = new ArrayList<>();
+                for (CompletableFuture<MinecraftService.ModSearchPage> f : futures) pages.add(f.getNow(null));
+                MinecraftService.ModSearchPage page = mergeSearchPages(queries, pages);
+                if (page == null) {
+                    String msg = ex == null ? "搜索失败" : (ex.getCause() == null ? ex.getMessage() : ex.getCause().getMessage());
+                    st.status.setText("搜索失败：" + msg);
+                    st.status.setStyle("-fx-text-fill: #ff8a7a;");
+                    setPackPlaceholder(st, "搜索失败，请重试");
+                    st.pageBar.getChildren().clear();
+                    return;
+                }
+                st.total = page.totalHits();
+                List<MinecraftService.ModSearchResult> list = page.items();
+                if (searching) list = sortByTitleMatch(queries, list);   // 搜索时按名称与搜索词的接近度排序（近的在前）
+                if (list.isEmpty()) {
+                    setPackPlaceholder(st, st.curPage > 1 ? "这一页没有内容，点上一页返回" : "没有找到匹配的" + st.label);
+                } else {
+                    st.cards.getChildren().clear();
+                    for (MinecraftService.ModSearchResult r : list) st.cards.getChildren().add(modCard(st.kind, r, () -> onPackOpenDetail(st, r)));
+                    scheduleGlassApply();   // 新卡片套液态玻璃
+                }
+                buildPackPageBar(st);
+                st.status.setText("共 " + fmtCount(st.total) + " 个" + st.label + " · 第 "
+                        + st.curPage + " / " + packPageCount(st) + " 页"
+                        + (note == null || note.isBlank() ? "" : " · 已翻译：" + note));
+            }));
     }
 
     /** 总页数（搜索最多返回约 1 万个结果，钳一下避免请求越界的页） */
@@ -7019,7 +7143,12 @@ public final class App extends Application {
                                        MinecraftService.ModVersion ver, Label verStatus) {
         if (mc.monitor.running()) { showToast("已有下载任务正在进行，请稍后再试", true); return; }
         String targetVer = st.targetVer == null ? null : st.targetVer.getValue();
-        if (st.dirName != null && (targetVer == null || targetVer.isBlank())) {
+        if ("datapack".equals(st.kind)) {
+            if (targetVer == null || st.worlds.get(targetVer) == null) {
+                showToast("请先选择存档；没有存档请先进游戏创建", true);
+                return;
+            }
+        } else if (st.dirName != null && (targetVer == null || targetVer.isBlank())) {
             showToast("请先选择目标版本", true);
             return;
         }
@@ -7110,8 +7239,21 @@ public final class App extends Application {
             return;
         }
 
-        // 光影/材质包：下载到目标版本实际生效的 shaderpacks / resourcepacks 目录
-        final Path dir = packsDirFor(st.dirName, targetVer);
+        // 光影/材质包：下载到目标版本实际生效的 shaderpacks / resourcepacks 目录；
+        // 数据包：放进所选存档的 datapacks 目录
+        final Path dir = "datapack".equals(st.kind)
+                ? st.worlds.get(targetVer).resolve("datapacks")
+                : packsDirFor(st.dirName, targetVer);
+        try {
+            Files.createDirectories(dir);
+        } catch (IOException io) {
+            mc.monitor.markFailed(idx, io.getMessage());
+            mc.monitor.finishFail(io.getMessage());
+            onDownloadEnd();
+            verStatus.setText("创建目录失败：" + io.getMessage());
+            verStatus.setStyle("-fx-text-fill: #ff8a7a;");
+            return;
+        }
         mc.downloadModSmart(ver.fileName(), dir, primary, fallback)
             .whenComplete((path, ex) -> Platform.runLater(() -> {
                 String msg = ex != null ? (ex.getCause() == null ? ex.getMessage() : ex.getCause().getMessage()) : null;
@@ -7206,7 +7348,8 @@ public final class App extends Application {
         if (mcVer != null && (mcVer.isBlank() || "全部".equals(mcVer) || "正在加载".equals(mcVer))) mcVer = null;
         if (loader != null && (loader.isBlank() || "全部".equals(loader))) loader = null;
         String sort = modDlSort == null ? "" : modDlSort.getValue();
-        boolean searching = q != null && !q.isBlank();
+        String rawQ = q == null ? "" : q.trim();
+        boolean searching = !rawQ.isBlank();
         // 搜索时不用热度排序：按名称与搜索词的接近度排序（API 取回按 relevance，页内再按名称接近度重排）
         String index = searching ? "relevance"
                 : "热度".equals(sort) ? "downloads"
@@ -7216,35 +7359,98 @@ public final class App extends Application {
         long seq = ++modDlSeq;
         modDlStatus.setText("正在加载第 " + modDlCurPage + " 页…");
         modDlStatus.setStyle("-fx-text-fill: #9eb4be;");
-        final boolean showAnim = !modDlLoaded;   // 已有内容时静默刷新，不再重放动画
-        if (showAnim) showMcLoading(true, modDlPage, modDlScroll);
         int offset = (modDlCurPage - 1) * MOD_PAGE_SIZE;
-        mc.searchModsPage(q, mcVer, loader, modDlCategory == null ? "" : modDlCategory, index, offset, MOD_PAGE_SIZE)
-                .whenComplete((page, ex) -> Platform.runLater(() -> {
-            if (seq != modDlSeq) return;    // 已发起新搜索/翻页，丢弃过期响应（动画交给最新请求收）
-            if (showAnim) showMcLoading(false, modDlPage);   // 数据已返回：先收动画，再铺内容
-            modDlLoaded = true;
-            if (ex != null) {
-                modDlStatus.setText("搜索失败：" + ex.getCause().getMessage());
-                modDlStatus.setStyle("-fx-text-fill: #ff8a7a;");
-                setModDlPlaceholder("搜索失败，请重试");
-                modDlPageBar.getChildren().clear();
-                return;
-            }
-            modDlTotal = page.totalHits();
-            List<MinecraftService.ModSearchResult> list = page.items();
-            if (searching) list = sortByTitleMatch(q, list);   // 搜索时按名称与搜索词的接近度排序（近的在前）
-            if (list.isEmpty()) {
-                setModDlPlaceholder(modDlCurPage > 1 ? "这一页没有内容，点上一页返回" : "没有找到匹配的 Mod");
-            } else {
-                modDlCards.getChildren().clear();
-                for (MinecraftService.ModSearchResult r : list) modDlCards.getChildren().add(modCard("mod", r, () -> onModOpenDetail(r)));
-                scheduleGlassApply();   // 新卡片套液态玻璃
-            }
-            buildModPageBar();
-            modDlStatus.setText("共 " + fmtCount(modDlTotal) + " 个 Mod · 第 "
-                    + modDlCurPage + " / " + modPageCount() + " 页");
+        // 新一次检索：先清空旧结果与分页，立刻重放加载动画
+        modDlCards.getChildren().clear();
+        modDlPageBar.getChildren().clear();
+        showMcLoading(true, modDlPage, modDlScroll);
+        final String fVer = mcVer, fLoader = loader;
+        final String fCat = modDlCategory == null ? "" : modDlCategory;
+        final String fIndex = index;
+        if (!searching) {
+            runModSearch(seq, rawQ, List.of(""), "", fVer, fLoader, fCat, fIndex, offset);
+            return;
+        }
+        // 中文/英文/拼音先自动翻译，再用译文搜索（译文与原文都查，结果合并去重）
+        modDlStatus.setText("正在翻译并搜索…");
+        SearchI18n.planAsync(rawQ).whenComplete((plan, ex) -> Platform.runLater(() -> {
+            if (seq != modDlSeq) return;   // 已发起新搜索/翻页，丢弃过期翻译
+            SearchI18n.Plan p = plan != null ? plan : new SearchI18n.Plan(List.of(rawQ), "");
+            runModSearch(seq, rawQ, p.queries(), p.note(), fVer, fLoader, fCat, fIndex, offset);
         }));
+    }
+
+    /** 真正发起（可能多查询的）Mod 搜索并渲染结果 */
+    private void runModSearch(long seq, String rawQ, List<String> queries, String note,
+                              String mcVer, String loader, String category, String index, int offset) {
+        boolean searching = !rawQ.isBlank();
+        List<CompletableFuture<MinecraftService.ModSearchPage>> futures = new ArrayList<>();
+        for (String t : queries)
+            futures.add(mc.searchModsPage(t, mcVer, loader, category, index, offset, MOD_PAGE_SIZE)
+                    .exceptionally(e -> null));
+        CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).whenComplete((v, ex) ->
+            Platform.runLater(() -> {
+                if (seq != modDlSeq) return;    // 已发起新搜索/翻页，丢弃过期响应（动画交给最新请求收）
+                showMcLoading(false, modDlPage);   // 数据已返回：先收动画，再铺内容
+                List<MinecraftService.ModSearchPage> pages = new ArrayList<>();
+                for (CompletableFuture<MinecraftService.ModSearchPage> f : futures) pages.add(f.getNow(null));
+                MinecraftService.ModSearchPage page = mergeSearchPages(queries, pages);
+                if (page == null) {
+                    String msg = ex == null ? "搜索失败" : (ex.getCause() == null ? ex.getMessage() : ex.getCause().getMessage());
+                    modDlStatus.setText("搜索失败：" + msg);
+                    modDlStatus.setStyle("-fx-text-fill: #ff8a7a;");
+                    setModDlPlaceholder("搜索失败，请重试");
+                    modDlPageBar.getChildren().clear();
+                    return;
+                }
+                modDlTotal = page.totalHits();
+                List<MinecraftService.ModSearchResult> list = page.items();
+                if (searching) list = sortByTitleMatch(queries, list);   // 搜索时按名称与搜索词的接近度排序（近的在前）
+                if (list.isEmpty()) {
+                    setModDlPlaceholder(modDlCurPage > 1 ? "这一页没有内容，点上一页返回" : "没有找到匹配的 Mod");
+                } else {
+                    modDlCards.getChildren().clear();
+                    for (MinecraftService.ModSearchResult r : list) modDlCards.getChildren().add(modCard("mod", r, () -> onModOpenDetail(r)));
+                    scheduleGlassApply();   // 新卡片套液态玻璃
+                }
+                buildModPageBar();
+                modDlStatus.setText("共 " + fmtCount(modDlTotal) + " 个 Mod · 第 "
+                        + modDlCurPage + " / " + modPageCount() + " 页"
+                        + (note == null || note.isBlank() ? "" : " · 已翻译：" + note));
+            }));
+    }
+
+    /**
+     * 合并多查询结果：第一条为主查询全部保留；后续查询若为中文，只保留标题/简介含中文的条目
+     * （英文搜中文项目时避免中文译文带进无关结果）；按项目去重并截断到一页大小。
+     */
+    private static MinecraftService.ModSearchPage mergeSearchPages(List<String> queries,
+            List<MinecraftService.ModSearchPage> pages) {
+        if (pages == null || pages.isEmpty()) return null;
+        boolean any = false;
+        for (MinecraftService.ModSearchPage p : pages) if (p != null) any = true;
+        if (!any) return null;
+        List<MinecraftService.ModSearchResult> merged = new ArrayList<>();
+        Set<String> seen = new java.util.HashSet<>();
+        long total = 0;
+        for (int i = 0; i < pages.size(); i++) {
+            MinecraftService.ModSearchPage p = pages.get(i);
+            if (p == null) continue;
+            total = Math.max(total, p.totalHits());
+            String q = i < queries.size() ? queries.get(i) : "";
+            boolean cjkQuery = SearchI18n.hasChinese(q);
+            for (MinecraftService.ModSearchResult r : p.items()) {
+                if (i > 0 && cjkQuery && !SearchI18n.hasChinese(r.title()) && !SearchI18n.hasChinese(r.summary()))
+                    continue;
+                String key = r.projectId() != null && !r.projectId().isBlank()
+                        ? r.projectId() : (r.site() + "|" + r.title());
+                if (!seen.add(key)) continue;
+                merged.add(r);
+            }
+        }
+        if (merged.size() > MOD_PAGE_SIZE)
+            merged = new ArrayList<>(merged.subList(0, MOD_PAGE_SIZE));
+        return new MinecraftService.ModSearchPage(merged, Math.max(total, merged.size()));
     }
 
     /** 总页数（Modrinth 搜索最多返回约 1 万个结果，钳一下避免请求越界的页） */
@@ -10444,6 +10650,7 @@ public final class App extends Application {
                     if (proc.exitValue() != 0) {
                         String crash = mc.findLatestCrashReport(id);
                         log("游戏异常退出。" + (crash.isBlank() ? "" : "崩溃报告：" + crash));
+                        if (!crash.isBlank()) pool.submit(() -> analyzeCrashReport(Path.of(crash)));
                     }
                 }));
             } catch (Exception ex) {
@@ -10458,6 +10665,72 @@ public final class App extends Application {
                 Platform.runLater(() -> launchBtn.setDisable(false));
             }
         });
+    }
+
+    /** 读取崩溃报告并分析（后台线程），只对本次启动产生的新报告弹窗 */
+    private void analyzeCrashReport(Path report) {
+        try {
+            if (!Files.isRegularFile(report)) return;
+            long age = System.currentTimeMillis() - Files.getLastModifiedTime(report).toMillis();
+            if (age > 10 * 60_000L) return;   // 旧报告（比如上次留下的）不弹窗
+            CrashAnalyzer.Report rep = CrashAnalyzer.analyze(Files.readString(report, StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            sb.append("可能原因：").append(System.lineSeparator());
+            for (String r : rep.reasons()) sb.append("• ").append(r).append(System.lineSeparator());
+            sb.append(System.lineSeparator()).append("处理建议：").append(System.lineSeparator());
+            for (String s : rep.suggestions()) sb.append("• ").append(s).append(System.lineSeparator());
+            log("崩溃分析：" + rep.headline() + "；" + String.join("；", rep.reasons()));
+            Platform.runLater(() -> showCrashAnalysis(report, rep, sb.toString()));
+        } catch (Exception ex) {
+            log("读取崩溃报告失败：" + ex.getMessage());
+        }
+    }
+
+    /** 崩溃分析弹窗：原因 + 建议 + 打开报告 */
+    private void showCrashAnalysis(Path report, CrashAnalyzer.Report rep, String details) {
+        if (mainStage == null) return;
+        Dialog<Void> d = new Dialog<>();
+        d.initOwner(mainStage);
+        d.initModality(Modality.WINDOW_MODAL);
+        d.setTitle("游戏崩溃分析");
+        d.getDialogPane().getButtonTypes().add(new ButtonType("关闭", ButtonBar.ButtonData.CANCEL_CLOSE));
+
+        Label head = new Label(rep.headline());
+        head.setWrapText(true);
+        head.getStyleClass().add("h2");
+        Label tip = new Label("检测到游戏异常退出，已自动分析最近的崩溃报告：");
+        tip.getStyleClass().addAll("muted", "small");
+
+        TextArea ta = new TextArea(details);
+        ta.setEditable(false);
+        ta.setWrapText(true);
+        ta.setPrefRowCount(12);
+        ta.setPrefColumnCount(52);
+
+        Button open = new Button("打开崩溃报告");
+        open.getStyleClass().add("ghost-btn");
+        open.setOnAction(e -> {
+            try {
+                Desktop.getDesktop().open(report.toFile());
+            } catch (Exception ex) {
+                showToast("打开失败：" + ex.getMessage(), true);
+            }
+        });
+        Button logBtn = new Button("打开启动器目录");
+        logBtn.getStyleClass().add("ghost-btn");
+        logBtn.setOnAction(e -> {
+            try {
+                Desktop.getDesktop().open(CONFIG.getParent().toFile());
+            } catch (Exception ex) {
+                showToast("打开失败：" + ex.getMessage(), true);
+            }
+        });
+
+        VBox box = new VBox(10, head, tip, ta, new HBox(10, open, logBtn));
+        box.setPrefWidth(600);
+        d.getDialogPane().setContent(box);
+        if (mainScene != null) d.getDialogPane().getStylesheets().addAll(mainScene.getStylesheets());
+        d.showAndWait();
     }
 
     /* ==================== 版本列表 / 安装 ==================== */
@@ -10679,6 +10952,40 @@ public final class App extends Application {
         loaderVerCombo.setMaxWidth(Double.MAX_VALUE);
         loaderVerCombo.setPromptText("原版无需选择");
         loaderVerCombo.setDisable(true);
+        loaderVerCombo.setVisible(false);
+        loaderVerCombo.setManaged(false);
+        // 换加载器版本时：重新判定 OptiFine 兼容性；Fabric 还要重新筛选 Fabric API
+        loaderVerCombo.valueProperty().addListener((o, a, b) -> {
+            updateOptiFineRowSelection();
+            if ("fabric".equals(selectedLoader())) refreshFabricApiCompat();
+        });
+
+        Label apiCap = new Label("Fabric API");
+        apiCap.getStyleClass().add("muted");
+        detailFabricApiCombo = new ComboBox<>();
+        detailFabricApiCombo.getStyleClass().add("dark-combo");
+        detailFabricApiCombo.setMaxWidth(Double.MAX_VALUE);
+        detailFabricApiCombo.setPromptText("不安装");
+        detailFabricApiWarn = new Label("如果不安装 Fabric API，大多数 Mod 都会无法使用！");
+        detailFabricApiWarn.getStyleClass().add("fabric-api-warn");
+        detailFabricApiWarn.setWrapText(true);
+        detailFabricApiWarn.setMaxWidth(Double.MAX_VALUE);
+        detailFabricApiWarn.setVisible(false);
+        detailFabricApiWarn.setManaged(false);
+        detailFabricApiCombo.valueProperty().addListener((o, a, b) -> updateFabricApiWarning());
+        detailFabricApiRow = new VBox(8, apiCap, detailFabricApiCombo, detailFabricApiWarn);
+        detailFabricApiRow.setVisible(false);
+        detailFabricApiRow.setManaged(false);
+
+        Label ofCap = new Label("OptiFine");
+        ofCap.getStyleClass().add("muted");
+        detailOptiFineCombo = new ComboBox<>();
+        detailOptiFineCombo.getStyleClass().add("dark-combo");
+        detailOptiFineCombo.setMaxWidth(Double.MAX_VALUE);
+        detailOptiFineCombo.setPromptText("不安装");
+        detailOptiFineRow = new VBox(8, ofCap, detailOptiFineCombo);
+        detailOptiFineRow.setVisible(false);
+        detailOptiFineRow.setManaged(false);
 
         detailInstallBtn = new Button("安 装");
         detailInstallBtn.getStyleClass().add("accent-btn");
@@ -10691,12 +10998,36 @@ public final class App extends Application {
         detailStatus.getStyleClass().addAll("muted", "small");
 
         VBox panel = new VBox(14, head, infoCard, kindCard, loaderVerCombo,
-                detailInstallBtn, detailProg, detailStatus);
+                detailFabricApiRow, detailOptiFineRow, detailInstallBtn, detailProg, detailStatus);
         panel.getStyleClass().add("panel");
         VBox.setVgrow(panel, Priority.ALWAYS);
         VBox page = new VBox(panel);
         VBox.setVgrow(panel, Priority.ALWAYS);
+        // 只显示该 MC 版本真实存在的加载器（NeoForge/Forge/Fabric）
+        if (detailVersion != null) checkLoaderAvailability(detailVersion.id);
         return page;
+    }
+
+    /** 按当前 MC 版本隐藏不存在的加载器选项；若正在选中的加载器不可用则退回原版 */
+    private void checkLoaderAvailability(String mcVer) {
+        for (String kind : List.of("forge", "neoforge", "fabric")) {
+            loaderListFuture(kind, mcVer).whenComplete((vs, err) -> Platform.runLater(() -> {
+                if (detailVersion == null || !mcVer.equals(detailVersion.id)) return;
+                boolean ok = err == null && vs != null && !vs.isEmpty();
+                ToggleButton chip = switch (kind) {
+                    case "forge" -> loaderForge;
+                    case "neoforge" -> loaderNeo;
+                    default -> loaderFabric;
+                };
+                if (chip == null) return;
+                chip.setVisible(ok);
+                chip.setManaged(ok);
+                if (!ok && chip.isSelected()) {
+                    loaderVanilla.setSelected(true);
+                    onLoaderKindChanged();
+                }
+            }));
+        }
     }
 
     private Label detailInfo(String text) {
@@ -10739,6 +11070,8 @@ public final class App extends Application {
         detailProg.setProgress(0);
         detailStatus.setText("");
         detailInstallBtn.setDisable(false);
+        // 按该 MC 版本隐藏不存在的加载器（NeoForge 仅 1.20.1+，Forge/Fabric 同理由版本列表判定）
+        checkLoaderAvailability(v.id);
         // 预取各加载器版本列表（后台并行），点选时大多直接命中缓存
         for (String kind : List.of("fabric", "forge", "neoforge")) loaderListFuture(kind, v.id);
         loaderVanilla.setSelected(true);          // 重置为原版（互斥组自动取消其余）
@@ -10780,11 +11113,28 @@ public final class App extends Application {
             loaderVerCombo.getItems().clear();
             loaderVerCombo.setPromptText("原版无需选择");
             loaderVerCombo.setDisable(true);
+            // 原版没有附加项：版本选择与 Fabric API / OptiFine 两行都不显示
+            loaderVerCombo.setVisible(false);
+            loaderVerCombo.setManaged(false);
+            detailFabricApiRow.setVisible(false);
+            detailFabricApiRow.setManaged(false);
+            detailOptiFineRow.setVisible(false);
+            detailOptiFineRow.setManaged(false);
             boolean inst = mc.getInstalled().contains(detailVersion.id);
             detailInstallBtn.setText(inst ? "重装原版" : "安 装");
             return;
         }
         detailInstallBtn.setText("安装 " + kindLabel(kind));
+        boolean fabric = "fabric".equals(kind);
+        detailFabricApiRow.setVisible(fabric);
+        detailFabricApiRow.setManaged(fabric);
+        if (fabric) loadFabricApiChoices(detailVersion.id);
+        // OptiFine 只在 Forge + 该 MC 版本有 OptiFine 构建时显示（拉取成功且非空才出现）
+        detailOptiFineRow.setVisible(false);
+        detailOptiFineRow.setManaged(false);
+        if ("forge".equals(kind)) loadOptiFineChoices(detailVersion.id);
+        loaderVerCombo.setVisible(true);
+        loaderVerCombo.setManaged(true);
         loaderVerCombo.setDisable(false);
         loaderVerCombo.getItems().clear();
         loaderVerCombo.setPromptText("加载中…");
@@ -10820,6 +11170,229 @@ public final class App extends Application {
         }
     }
 
+    /** Fabric API 下拉项：不安装 / 自动（最新） / 该 MC 版本下可用的具体版本 */
+    private void loadFabricApiChoices(String mcVer) {
+        detailFabricApiMcVer = mcVer;
+        detailFabricApiAll = List.of();
+        detailFabricApiVersions = List.of();
+        detailFabricApiLoaded = false;
+        detailFabricApiFailed = false;
+        detailFabricApiSeq++;   // 丢弃上一轮仍在进行的过滤结果
+        detailFabricApiCombo.getItems().setAll("加载中…");
+        detailFabricApiCombo.getSelectionModel().selectFirst();
+        detailFabricApiCombo.setDisable(true);
+        mc.listModVersions("fabric-api", mcVer, "fabric").whenComplete((vs, err) -> {
+            Platform.runLater(() -> {
+                if (!mcVer.equals(detailFabricApiMcVer) || !"fabric".equals(selectedLoader())) return;
+                if (err != null) {
+                    Throwable cause = err.getCause() != null ? err.getCause() : err;
+                    log("Fabric API 版本列表获取失败：" + cause.getMessage());
+                    // 拉取失败时退回旧行为：允许直接装最新（不阻塞安装）
+                    detailFabricApiFailed = true;
+                    detailFabricApiCombo.setDisable(false);
+                    detailFabricApiCombo.getItems().setAll("不安装", "自动（最新）");
+                    detailFabricApiCombo.getSelectionModel().select(1);
+                    updateFabricApiWarning();
+                    return;
+                }
+                detailFabricApiAll = vs == null ? List.of() : vs;
+                detailFabricApiLoaded = true;
+                refreshFabricApiCompat();
+            });
+        });
+    }
+
+    /** 按当前选中的 Fabric Loader 过滤 Fabric API；没有兼容版本时显示「无可用版本」并禁用下拉 */
+    private void refreshFabricApiCompat() {
+        long seq = ++detailFabricApiSeq;
+        if (detailFabricApiCombo == null) return;
+        String loaderVer = selectedLoaderVersion();
+        detailFabricApiVersions = List.of();
+        if (detailFabricApiFailed) {   // 名单拉取失败：保持可用的「不安装 / 自动最新」
+            detailFabricApiCombo.getItems().setAll("不安装", "自动（最新）");
+            detailFabricApiCombo.getSelectionModel().select(1);
+            detailFabricApiCombo.setDisable(false);
+            updateFabricApiWarning();
+            return;
+        }
+        detailFabricApiCombo.getItems().setAll("加载中…");
+        detailFabricApiCombo.getSelectionModel().selectFirst();
+        detailFabricApiCombo.setDisable(true);
+        if (detailFabricApiLoaded && detailFabricApiAll.isEmpty()) {
+            // 该 MC 版本没有 Fabric API：显示「无可用版本」并禁用
+            detailFabricApiCombo.getItems().setAll("无可用版本");
+            detailFabricApiCombo.getSelectionModel().selectFirst();
+            updateFabricApiWarning();
+            return;
+        }
+        // 名单或加载器版本还没就绪：保持加载中，等另一项就绪时会再次刷新
+        if (!detailFabricApiLoaded || loaderVer == null) return;
+        List<MinecraftService.ModVersion> all = detailFabricApiAll;
+        pool.submit(() -> {
+            List<MinecraftService.ModVersion> compat;
+            try {
+                compat = filterFabricApiForLoader(all, loaderVer);
+            } catch (Exception ex) {
+                Platform.runLater(() -> log("Fabric API 兼容性检测失败：" + ex.getMessage()));
+                compat = null;
+            }
+            List<MinecraftService.ModVersion> f = compat;
+            Platform.runLater(() -> {
+                if (seq != detailFabricApiSeq || !"fabric".equals(selectedLoader())) return;
+                detailFabricApiCombo.setDisable(false);
+                if (f == null) {
+                    detailFabricApiCombo.getItems().setAll("不安装", "自动（最新）");
+                    detailFabricApiCombo.getSelectionModel().select(1);
+                    updateFabricApiWarning();
+                    return;
+                }
+                detailFabricApiVersions = f;
+                if (f.isEmpty()) {
+                    detailFabricApiCombo.getItems().setAll("无可用版本");
+                    detailFabricApiCombo.getSelectionModel().selectFirst();
+                    detailFabricApiCombo.setDisable(true);
+                    updateFabricApiWarning();
+                    return;
+                }
+                List<String> items = new ArrayList<>();
+                items.add("不安装");
+                items.add("自动（最新）");
+                for (MinecraftService.ModVersion v : f) {
+                    if (v.versionNumber() != null && !v.versionNumber().isBlank())
+                        items.add(v.versionNumber());
+                }
+                String keep = detailFabricApiCombo.getValue();
+                detailFabricApiCombo.getItems().setAll(items);
+                if (keep != null && items.contains(keep)) detailFabricApiCombo.setValue(keep);
+                else detailFabricApiCombo.getSelectionModel().select(1);
+                updateFabricApiWarning();
+            });
+        });
+    }
+
+    /** 有可用 Fabric API 但用户选了「不安装」时显示红字警告；加载中/无可用版本/未安装列表时不显示 */
+    private void updateFabricApiWarning() {
+        if (detailFabricApiWarn == null || detailFabricApiCombo == null) return;
+        boolean show = "fabric".equals(selectedLoader())
+                && !detailFabricApiCombo.isDisable()
+                && !detailFabricApiVersions.isEmpty()
+                && "不安装".equals(detailFabricApiCombo.getValue());
+        detailFabricApiWarn.setVisible(show);
+        detailFabricApiWarn.setManaged(show);
+    }
+
+    /**
+     * Fabric API 的 Loader 最低要求随时间单调升高（越新的 API 要求越新的 Loader），
+     * 因此用二分查找定位第一个兼容版本，它及更旧的版本都视为兼容。
+     */
+    private List<MinecraftService.ModVersion> filterFabricApiForLoader(
+            List<MinecraftService.ModVersion> all, String loaderVer) throws Exception {
+        List<MinecraftService.ModVersion> sorted = new ArrayList<>(all);
+        sorted.sort((a, b) -> {
+            String da = a.datePublished() == null ? "" : a.datePublished();
+            String db = b.datePublished() == null ? "" : b.datePublished();
+            return db.compareTo(da);
+        });
+        int lo = 0, hi = sorted.size();
+        // 常见情况：最新版就兼容（只下载 1 个 jar）
+        if (isLoaderCompatible(sorted.get(0), loaderVer)) return new ArrayList<>(sorted);
+        // 最老的也不兼容 → 无可用版本
+        if (!isLoaderCompatible(sorted.get(sorted.size() - 1), loaderVer)) return List.of();
+        while (lo < hi) {
+            int mid = (lo + hi) / 2;
+            if (isLoaderCompatible(sorted.get(mid), loaderVer)) hi = mid;
+            else lo = mid + 1;
+        }
+        if (lo >= sorted.size()) return List.of();
+        return new ArrayList<>(sorted.subList(lo, sorted.size()));
+    }
+
+    private boolean isLoaderCompatible(MinecraftService.ModVersion v, String loaderVer) throws Exception {
+        String min = mc.fabricApiMinLoader(v);
+        return min.isBlank() || MinecraftService.versionAtLeast(loaderVer, min);
+    }
+
+    /** Forge 页面：拉取该 MC 版本可用的 OptiFine，并查它们对 Forge 的兼容性 */
+    private void loadOptiFineChoices(String mcVer) {
+        detailOptiFineMcVer = mcVer;
+        detailOptiFineVersions = List.of();
+        detailOptiFineCompat = Map.of();
+        detailOptiFineCombo.getItems().setAll("不安装");
+        detailOptiFineCombo.getSelectionModel().clearSelection();
+        detailOptiFineCombo.setPromptText("加载中…");
+        loaderListFuture("optifine", mcVer).whenComplete((vs, err) -> {
+            if (err != null || vs == null || vs.isEmpty()) return;   // 该 MC 版本没有 OptiFine
+            pool.submit(() -> {
+                Map<String, String> compat;
+                try {
+                    compat = mc.optiFineForgeCompat(mcVer, vs);
+                } catch (Exception ex) {
+                    log("OptiFine 兼容信息获取失败：" + ex.getMessage());
+                    compat = Map.of();
+                }
+                Map<String, String> fCompat = compat;
+                Platform.runLater(() -> {
+                    if (!mcVer.equals(detailOptiFineMcVer) || !"forge".equals(selectedLoader())) return;
+                    detailOptiFineCombo.setPromptText(null);
+                    detailOptiFineVersions = vs;
+                    detailOptiFineCompat = fCompat;
+                    updateOptiFineRowSelection();
+                });
+            });
+        });
+    }
+
+    /** 当前加载器选择解析出的具体版本号；「自动」取列表里最新的那个 */
+    private String selectedLoaderVersion() {
+        if (loaderVerCombo == null) return null;
+        String v = loaderVerCombo.getValue();
+        if (v == null || v.isBlank() || "加载中…".equals(v)) return null;
+        if (v.startsWith("自动")) {
+            for (String s : loaderVerCombo.getItems()) {
+                if (s != null && !s.startsWith("自动") && !s.isBlank()) return s;
+            }
+            return null;
+        }
+        return v;
+    }
+
+    /** 按当前 Forge 版本刷新 OptiFine 行：只列出兼容该 Forge 的 OptiFine，没有就整行隐藏 */
+    private void updateOptiFineRowSelection() {
+        if (detailOptiFineCombo == null || detailOptiFineRow == null) return;
+        if (!"forge".equals(selectedLoader())) {
+            detailOptiFineRow.setVisible(false);
+            detailOptiFineRow.setManaged(false);
+            return;
+        }
+        String fv = selectedLoaderVersion();
+        if (fv == null) {
+            detailOptiFineRow.setVisible(false);
+            detailOptiFineRow.setManaged(false);
+            return;
+        }
+        List<String> eligible = new ArrayList<>();
+        for (String label : detailOptiFineVersions) {
+            if (!detailOptiFineCompat.containsKey(label)) continue;
+            String limit = detailOptiFineCompat.get(label);
+            if (limit == null) continue;   // 明确不兼容
+            if (limit.isBlank() || MinecraftService.forgeVersionAtMost(fv, limit)) eligible.add(label);
+        }
+        if (eligible.isEmpty()) {
+            detailOptiFineRow.setVisible(false);
+            detailOptiFineRow.setManaged(false);
+            return;
+        }
+        List<String> items = new ArrayList<>();
+        items.add("不安装");
+        items.addAll(eligible);
+        String keep = detailOptiFineCombo.getValue();
+        detailOptiFineCombo.getItems().setAll(items);
+        if (keep != null && items.contains(keep)) detailOptiFineCombo.setValue(keep);
+        else detailOptiFineCombo.getSelectionModel().clearSelection();   // 默认空白，不自动选
+        detailOptiFineRow.setVisible(true);
+        detailOptiFineRow.setManaged(true);
+    }
+
     private void fillLoaderCombo(List<String> vs) {
         loaderVerCombo.getItems().clear();
         if (vs.isEmpty()) {
@@ -10837,6 +11410,24 @@ public final class App extends Application {
         if (detailVersion == null) return;
         String kind = selectedLoader();
         String mcVer = detailVersion.id;
+        String apiChoice = detailFabricApiCombo == null ? null : detailFabricApiCombo.getValue();
+        // 「不安装」跳过；未选择（null）或选了「自动（最新）」→ 装最新兼容版；否则装指定版本
+        final boolean fabricApiEnabled = "fabric".equals(kind) && detailFabricApiCombo != null
+                && !detailFabricApiCombo.isDisable() && !"不安装".equals(apiChoice)
+                && !"无可用版本".equals(apiChoice);
+        final String apiWanted = (apiChoice == null || apiChoice.startsWith("自动")) ? null : apiChoice;
+        final List<MinecraftService.ModVersion> apiVersions = detailFabricApiVersions;
+        String ofChoice = detailOptiFineCombo == null ? null : detailOptiFineCombo.getValue();
+        // Forge 页面：只有当前 Forge 版本支持且用户明确选了 OptiFine 才安装（默认空白）
+        final boolean optifineEnabled = "forge".equals(kind) && detailOptiFineRow != null
+                && detailOptiFineRow.isVisible() && ofChoice != null && !"不安装".equals(ofChoice);
+        final String ofWanted = ofChoice;
+        final List<String> ofVersions = new ArrayList<>();
+        if (detailOptiFineCombo != null) {
+            for (String it : detailOptiFineCombo.getItems()) {
+                if (!"不安装".equals(it) && !it.startsWith("自动")) ofVersions.add(it);
+            }
+        }
         String loaderVer = null;
         if (!"vanilla".equals(kind)) {
             String v = loaderVerCombo.getValue();
@@ -10863,6 +11454,53 @@ public final class App extends Application {
                     id = mc.installLoader(kind, mcVer, fLoaderVer, this::log,
                             d -> Platform.runLater(() -> detailProg.setProgress(d / 100.0)),
                             s -> Platform.runLater(() -> detailStatus.setText(s)));
+                }
+                // Fabric：按用户选择安装 Fabric API（只允许当前 Loader 兼容的版本）
+                if (fabricApiEnabled) {
+                    final String loaderId = id;
+                    Platform.runLater(() -> detailStatus.setText("正在安装 Fabric API…"));
+                    try {
+                        String apiUrl = null;
+                        if (apiWanted != null) {
+                            for (MinecraftService.ModVersion v : apiVersions) {
+                                if (apiWanted.equals(v.versionNumber())) { apiUrl = v.fileUrl(); break; }
+                            }
+                        } else if (!apiVersions.isEmpty()) {
+                            apiUrl = apiVersions.get(0).fileUrl();   // 最新兼容版
+                        }
+                        if (apiUrl == null || apiUrl.isBlank()) {
+                            log("当前 Fabric Loader 没有可用的 Fabric API 版本，已跳过");
+                        } else {
+                            Path mods = modsDirFor(loaderId);
+                            mc.downloadModByUrl(apiUrl, mods).join();
+                            log("已安装 Fabric API" + (apiWanted == null ? "（最新兼容版）" : " " + apiWanted)
+                                    + " → " + mods);
+                        }
+                    } catch (Exception fe) {
+                        Throwable cause = fe.getCause() != null ? fe.getCause() : fe;
+                        log("Fabric API 安装失败：" + cause.getMessage()
+                                + "（Fabric 已装好，可稍后在 Mod 下载页手动安装）");
+                    }
+                }
+                // Forge：可选把 OptiFine 以 Mod 形式放进 mods（不安装 / 自动最新 / 指定版本）
+                if (optifineEnabled) {
+                    final String loaderId = id;
+                    try {
+                        String label = ofWanted != null ? ofWanted
+                                : (ofVersions.isEmpty() ? null : ofVersions.get(0));
+                        if (label == null) {
+                            log("未找到可用的 OptiFine 版本，已跳过");
+                        } else {
+                            Platform.runLater(() -> detailStatus.setText("正在安装 OptiFine…"));
+                            Path mods = modsDirFor(loaderId);
+                            String fn = mc.installOptiFineMod(mcVer, label, mods);
+                            log("已安装 OptiFine " + label + " → " + mods.resolve(fn));
+                        }
+                    } catch (Exception oe) {
+                        Throwable cause = oe.getCause() != null ? oe.getCause() : oe;
+                        log("OptiFine 安装失败：" + cause.getMessage()
+                                + "（Forge 已装好，可稍后在 Mod 下载页手动安装）");
+                    }
                 }
                 mc.monitor.finishOk();
                 String fId = id;
@@ -11361,7 +11999,11 @@ public final class App extends Application {
         loaderTagCache.clear();   // 版本目录/版本 json 可能刚被整合包安装改写，重新识别加载器
         String prev = installedVerBox.getValue();
         installedVerBox.getItems().setAll(installed);
-        if (prev != null && installed.contains(prev)) installedVerBox.getSelectionModel().select(prev);
+        // 优先恢复上次选择的版本；不存在（被删/改名）再退回本次会话的选择，最后取第一个
+        String want = null;
+        if (lastVersionId != null && !lastVersionId.isBlank() && installed.contains(lastVersionId)) want = lastVersionId;
+        else if (prev != null && installed.contains(prev)) want = prev;
+        if (want != null) installedVerBox.getSelectionModel().select(want);
         else if (!installed.isEmpty()) installedVerBox.getSelectionModel().selectFirst();
         updateSelLabel();
     }
@@ -12628,6 +13270,7 @@ public final class App extends Application {
 
     static final class Config {
         public String gameDir = "";
+        public String lastVersion = "";           // 上次选择的游戏版本 id（启动时自动选中）
         public String javaPath = "";
         public boolean autoJava = true;
         public boolean useMirror = true;
@@ -12823,14 +13466,26 @@ public final class App extends Application {
         }
     }
 
-    /** 搜索结果重排：按标题与搜索词的接近度降序（完全匹配 > 前缀 > 包含 > 编辑距离近），近的在前 */
-    private static List<MinecraftService.ModSearchResult> sortByTitleMatch(String query,
+    /** 搜索结果重排：按标题与任一搜索词（原文/译文）的接近度降序，近的在前 */
+    private static List<MinecraftService.ModSearchResult> sortByTitleMatch(List<String> queries,
             List<MinecraftService.ModSearchResult> list) {
-        String q = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
-        if (q.isEmpty() || list == null || list.size() < 2) return list;
+        if (queries == null || list == null || list.size() < 2) return list;
+        List<String> qs = new ArrayList<>();
+        for (String s : queries) {
+            if (s == null || s.isBlank()) continue;
+            qs.add(s.trim().toLowerCase(Locale.ROOT));
+        }
+        if (qs.isEmpty()) return list;
         List<MinecraftService.ModSearchResult> out = new ArrayList<>(list);
-        out.sort((a, b) -> Double.compare(titleCloseness(q, b.title()), titleCloseness(q, a.title())));
+        out.sort((a, b) -> Double.compare(bestTitlesCloseness(qs, b.title()), bestTitlesCloseness(qs, a.title())));
         return out;
+    }
+
+    /** 标题与多个搜索词中最接近的那个的得分 */
+    private static double bestTitlesCloseness(List<String> qs, String title) {
+        double best = Double.NEGATIVE_INFINITY;
+        for (String q : qs) best = Math.max(best, titleCloseness(q, title));
+        return best;
     }
 
     /** 标题与搜索词的接近度得分（越大越近）：完全匹配 > 前缀 > 包含 > 公共前缀/编辑距离 */
@@ -12879,6 +13534,7 @@ public final class App extends Application {
                     mainStage.setHeight(c.winH);
                 }
                 if (c.gameDir != null && !c.gameDir.isBlank()) mc.gameDir = Path.of(c.gameDir);
+                lastVersionId = c.lastVersion == null ? "" : c.lastVersion;
                 mc.javaPath = c.javaPath == null ? "" : c.javaPath;
                 mc.autoJava = c.autoJava;
                 // 下载设置（旧配置没有源选择字段时按 useMirror 折算）
@@ -13060,6 +13716,7 @@ public final class App extends Application {
         try {
             Config c = new Config();
             c.gameDir = mc.gameDir.toString();
+            c.lastVersion = lastVersionId;
             c.javaPath = mc.javaPath;
             c.autoJava = mc.autoJava;
             c.useMirror = mc.fileSourceMode.contains("mirror");   // 兼容旧版配置字段

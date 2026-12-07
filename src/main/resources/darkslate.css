@@ -177,6 +177,21 @@
 }
 .danger-btn:hover { -fx-background-color: rgba(229, 72, 77, 0.15); }
 
+/* Fabric API 未安装警告：醒目红字 + 半透明浅红底（有可用版本但用户选择「不安装」时显示） */
+.fabric-api-warn {
+  -fx-text-fill: #d9363e;
+  -fx-background-color: rgba(229, 72, 77, 0.13);
+  -fx-background-radius: 8;
+  -fx-padding: 7 12;
+  -fx-font-size: 12.5px;
+  -fx-font-weight: 700;
+}
+/* 自定义壁纸主题下卡片文字会被统一改色，这里提权保持红色可辨 */
+.custom-bg .card .fabric-api-warn, .custom-bg .mod-cell-card .fabric-api-warn {
+  -fx-text-fill: #ff6b70;
+  -fx-background-color: rgba(229, 72, 77, 0.22);
+}
+
 /* ---- 左侧导航 ---- */
 .rail-btn {
   -fx-background-color: transparent;
@@ -307,26 +322,26 @@
 }
 .dark-combo .arrow-button { -fx-background-color: transparent; -fx-padding: 0 10 0 0; }
 .dark-combo .arrow { -fx-background-color: #8b9aa3; }
-/* 下拉弹出层：深底浅字强制高对比（修复弹出列表白底浅字看不清；特异性压过 .custom-bg/.list-cell 等覆盖源） */
+/* 下拉弹出层：与其他控件一致的浅色半透明底 + 深色字（深底字在自定义壁纸下会看不清） */
 .combo-box-popup .list-view {
-  -fx-background-color: #17262e;
+  -fx-background-color: rgba(255, 255, 255, 0.93);
   -fx-background-radius: 12;
-  -fx-border-color: rgba(45, 212, 191, 0.45);
+  -fx-border-color: rgba(45, 212, 191, 0.55);
   -fx-border-width: 1;
-  -fx-effect: dropshadow(gaussian, rgba(0, 0, 0, 0.45), 18, 0.3, 0, 8);
+  -fx-effect: dropshadow(gaussian, rgba(30, 64, 84, 0.25), 18, 0.2, 0, 8);
 }
 .combo-box-popup .list-view .list-cell {
-  -fx-background-color: #17262e;
-  -fx-text-fill: #e8f1f5;
+  -fx-background-color: transparent;
+  -fx-text-fill: #22333b;
   -fx-padding: 10 14;
 }
 .combo-box-popup .list-view .list-cell:hover {
-  -fx-background-color: #243944;
-  -fx-text-fill: #ffffff;
+  -fx-background-color: rgba(45, 212, 191, 0.18);
+  -fx-text-fill: #0b7a72;
 }
 .combo-box-popup .list-view .list-cell:selected {
-  -fx-background-color: rgba(45, 212, 191, 0.3);
-  -fx-text-fill: #5eead4;
+  -fx-background-color: rgba(45, 212, 191, 0.28);
+  -fx-text-fill: #0b7a72;
 }
 
 /* ---- 复选框 ---- */

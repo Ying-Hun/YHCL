@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -30,6 +31,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
+import java.util.zip.ZipInputStream;
 
 public final class MinecraftService {
 
@@ -881,12 +883,13 @@ public final class MinecraftService {
 
     /* ============ 加载器：版本列表 ============ */
 
-    /** loader: fabric / forge / neoforge，返回新版本在前 */
+    /** loader: fabric / forge / neoforge / quilt / optifine，返回新版本在前 */
     public List<String> listLoaderVersions(String loader, String mcVer) throws Exception {
         return switch (loader) {
             case "fabric"   -> listFabricLoaders(mcVer);
             case "forge"    -> listForge(mcVer);
             case "neoforge" -> listNeoForge(mcVer);
+            case "optifine" -> listOptiFine(mcVer);
             default -> new ArrayList<>();
         };
     }
@@ -900,6 +903,164 @@ public final class MinecraftService {
             if (!ver.isEmpty()) out.add(ver);
         }
         return out;   // 官方接口本身就是新版本在前
+    }
+
+    /**
+     * 查询 OptiFine 各 edition 对 Forge 的兼容情况（optifine.net changelog）。
+     * 返回 label → 兼容的最高 Forge 版本；"" = 旧版未标版本（任意 Forge）；null = 不兼容。
+     */
+    public Map<String, String> optiFineForgeCompat(String mcVer, List<String> labels) throws Exception {
+        Map<String, String> out = new LinkedHashMap<>();
+        if (labels == null || labels.isEmpty()) return out;
+        // 取字母编号最大的 edition 去查 changelog（例如 1.12.2 的 G5 比 C9 新）
+        String latest = labels.get(0);
+        for (String l : labels) {
+            if (optiFineRank(l) > optiFineRank(latest)
+                    || (optiFineRank(l) == optiFineRank(latest) && latest.contains("pre") && !l.contains("pre")))
+                latest = l;
+        }
+        int sp = latest.lastIndexOf(' ');
+        String type = sp > 0 ? latest.substring(0, sp) : "HD_U";
+        String patch = sp > 0 ? latest.substring(sp + 1) : latest;
+        String file = (patch.startsWith("pre") ? "preview_" : "")
+                + "OptiFine_" + mcVer + "_" + type + "_" + patch + ".jar";
+        String text = getText("https://optifine.net/changelog?f="
+                + java.net.URLEncoder.encode(file, StandardCharsets.UTF_8), "");
+        String[] lines = text.split("\\r?\\n");
+        Pattern forgeVer = Pattern.compile("compatible with Forge\\s+#?([0-9][0-9.]*)");
+        for (String label : labels) {
+            String edition = label.replace(' ', '_');
+            String header = "OptiFine " + mcVer + "_" + edition;
+            int start = -1;
+            for (int i = 0; i < lines.length; i++) {
+                if (lines[i].trim().startsWith(header)) { start = i; break; }
+            }
+            if (start < 0) { out.put(label, null); continue; }
+            StringBuilder body = new StringBuilder();
+            for (int i = start + 1; i < lines.length; i++) {
+                String ln = lines[i].trim();
+                if (ln.startsWith("OptiFine ")) break;
+                body.append(ln).append('\n');
+            }
+            String b = body.toString();
+            int neg = b.lastIndexOf("not compatible with Forge");
+            int pos = lastForgeCompatibleIndex(b);
+            if (pos < 0 && neg < 0) {
+                // 1.12.2 及更早的日志常不写 Forge 兼容行，按兼容处理；新版本没写则视为未知/不兼容
+                out.put(label, legacyMc(mcVer) ? "" : null);
+                continue;
+            }
+            if (neg > pos) { out.put(label, null); continue; }   // 最后一条是「不兼容」
+            String tail = b.substring(pos);
+            java.util.regex.Matcher m = forgeVer.matcher(tail);
+            if (m.find()) {
+                String ver = m.group(1);
+                // 老版本写的是「compatible with Forge #2615」这类 issue 编号，不是版本号
+                out.put(label, ver.contains(".") ? ver : "");
+            } else {
+                out.put(label, "");
+            }
+        }
+        return out;
+    }
+
+    /** 最后一个「compatible with Forge」位置（排除 not compatible） */
+    private static int lastForgeCompatibleIndex(String text) {
+        int idx = -1, from = 0;
+        String key = "compatible with Forge";
+        while (true) {
+            int i = text.indexOf(key, from);
+            if (i < 0) break;
+            int j = i;
+            while (j > 0 && Character.isWhitespace(text.charAt(j - 1))) j--;
+            boolean negative = j >= 3 && text.regionMatches(true, j - 3, "not", 0, 3);
+            if (!negative) idx = i;
+            from = i + key.length();
+        }
+        return idx;
+    }
+
+    /** 1.12.2 及更早的 MC 版本 */
+    private static boolean legacyMc(String mcVer) {
+        try {
+            String[] p = mcVer.split("\\.");
+            return p.length >= 2 && Integer.parseInt(p[0]) == 1 && Integer.parseInt(p[1]) <= 12;
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    /** 比较 Forge 版本是否不超过 limit（limit 位数少于 selected 时只比前几段） */
+    public static boolean forgeVersionAtMost(String selected, String limit) {
+        if (limit == null || limit.isBlank()) return true;
+        String[] a = selected.split("\\."), b = limit.split("\\.");
+        int n = b.length;
+        for (int i = 0; i < n; i++) {
+            int av = i < a.length ? parseIntSafe(a[i]) : 0;
+            int bv = parseIntSafe(b[i]);
+            if (av != bv) return av < bv;
+        }
+        return true;
+    }
+
+    private static int parseIntSafe(String s) {
+        try {
+            return Integer.parseInt(s.replaceAll("[^0-9].*$", ""));
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    /** OptiFine 版本列表：显示为「HD_U I6」；预览版排在正式版后面 */
+    private List<String> listOptiFine(String mcVer) throws Exception {
+        String json = getText("https://bmclapi2.bangbang93.com/optifine/" + mcVer, "");
+        JsonNode arr = MAPPER.readTree(json);
+        List<String> out = new ArrayList<>();
+        if (arr.isArray()) {
+            for (JsonNode n : arr) {
+                String type = n.path("type").asText("");
+                String patch = n.path("patch").asText("");
+                if (type.isBlank() || patch.isBlank()) continue;
+                out.add(type + " " + patch);
+            }
+        }
+        out.sort((a, b) -> {
+            boolean pa = a.contains("pre"), pb = b.contains("pre");
+            if (pa != pb) return pa ? 1 : -1;
+            if (optiFineRank(a) != optiFineRank(b)) return Integer.compare(optiFineRank(b), optiFineRank(a));
+            return optiFineOrder(b, a);   // 新版本在前
+        });
+        return out;
+    }
+
+    /** edition 字母编号排序值：HD_U_G5 / HD_U_G5_pre1 → G*1000+5 */
+    private static int optiFineRank(String label) {
+        String edition = label.replace(' ', '_');
+        java.util.regex.Matcher m = Pattern.compile("([A-Za-z])(\\d+)").matcher(edition);
+        int rank = 0;
+        while (m.find())
+            rank = Math.max(rank, Character.toUpperCase(m.group(1).charAt(0)) * 1000
+                    + Integer.parseInt(m.group(2)));
+        return rank;
+    }
+
+    /** 比较 OptiFine 版本尾号（I6 > I5 > I4，字面无数字时退回字符串比较） */
+    private static int optiFineOrder(String a, String b) {
+        String av = a.substring(a.lastIndexOf(' ') + 1), bv = b.substring(b.lastIndexOf(' ') + 1);
+        int an = trailingInt(av), bn = trailingInt(bv);
+        if (an >= 0 && bn >= 0) return Integer.compare(an, bn);
+        return av.compareToIgnoreCase(bv);
+    }
+
+    private static int trailingInt(String s) {
+        int i = s.length() - 1;
+        while (i >= 0 && Character.isDigit(s.charAt(i))) i--;
+        if (i == s.length() - 1) return -1;
+        try {
+            return Integer.parseInt(s.substring(i + 1));
+        } catch (NumberFormatException e) {
+            return -1;
+        }
     }
 
     private List<String> listForge(String mcVer) throws Exception {
@@ -918,6 +1079,9 @@ public final class MinecraftService {
     }
 
     private List<String> listNeoForge(String mcVer) throws Exception {
+        // NeoForge 从 1.20.1 才开始支持，更早的版本（如 1.16.5）没有任何构建
+        if (!mcVer.matches("1\\.\\d+(\\.\\d+)?") || compareVer(mcVer, "1.20.1") < 0)
+            throw new IOException(mcVer + " 不支持 NeoForge");
         // 新坐标 net/neoforged/neoforge：1.20.2+，版本号去掉 "1." 前缀（如 1.21.4 -> 21.4.x）
         // 旧坐标 net/neoforged/forge：仅 1.20.1，版本 1.20.1-47.1.x
         String prefix = mcVer.replaceFirst("^1\\.", "") + ".";
@@ -1099,6 +1263,22 @@ public final class MinecraftService {
                 MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(node), StandardCharsets.UTF_8);
         log.accept("Fabric Loader " + loaderVer + " 已写入版本 " + id);
         return id;
+    }
+
+    /**
+     * OptiFine 以 Forge Mod 形式安装：下载官方 jar（BMCLAPI 镜像）到 mods 目录。
+     * 返回写入的文件名。label 形如「HD_U I6」。
+     */
+    public String installOptiFineMod(String mcVer, String label, Path modsDir) throws Exception {
+        int sp = label.lastIndexOf(' ');
+        String type = sp > 0 ? label.substring(0, sp) : "HD_U";
+        String patch = sp > 0 ? label.substring(sp + 1) : label;
+        String fileName = "OptiFine_" + mcVer + "_" + type + "_" + patch + ".jar";
+        Files.createDirectories(modsDir);
+        downloadFile("https://bmclapi2.bangbang93.com/optifine/" + mcVer + "/" + type + "/" + patch,
+                modsDir.resolve(fileName), null);
+        monitor.registerDownloaded(modsDir.resolve(fileName));
+        return fileName;
     }
 
     /**
@@ -3661,7 +3841,7 @@ public final class MinecraftService {
                 // 并行后总耗时 = max(两源)，CF 超 8s/失败直接降级 Modrinth 单源
                 java.util.concurrent.CompletableFuture<ModSearchPage> mrF =
                         java.util.concurrent.CompletableFuture.supplyAsync(() -> {
-                            try { return modrinthSearch(q, facetList, index, offset, limit); }
+                            try { return modrinthSearch(q, facetList, index, offset, limit, "mod"); }
                             catch (Exception e) { return null; }
                         });
                 java.util.concurrent.CompletableFuture<ModSearchPage> cfF =
@@ -3694,18 +3874,20 @@ public final class MinecraftService {
                 if (mcVersion != null && !mcVersion.isBlank())
                     facetList.add("[\"versions:" + mcVersion + "\"]");
                 String q = (query == null || query.isBlank() || "*".equals(query)) ? "" : query;
-                // CurseForge classId：整合包 4471 / 光影 6552 / 材质包 12；站点路径用于结果链接
+                // CurseForge classId：整合包 4471 / 光影 6552 / 材质包 12 / 数据包 6945；站点路径用于结果链接
                 long classId = switch (kind) {
-                    case "modpack" -> 4471; case "shader" -> 6552; case "resourcepack" -> 12; default -> 0;
+                    case "modpack" -> 4471; case "shader" -> 6552; case "resourcepack" -> 12;
+                    case "datapack" -> 6945; default -> 0;
                 };
                 String sitePath = switch (kind) {
                     case "modpack" -> "modpacks"; case "shader" -> "shaders";
-                    case "resourcepack" -> "texture-packs"; default -> "mc-mods";
+                    case "resourcepack" -> "texture-packs"; case "datapack" -> "data-packs";
+                    default -> "mc-mods";
                 };
                 // 双源并行（同 searchModsPage）：CF 慢/挂不拖总耗时，超 8s 降级 Modrinth 单源
                 java.util.concurrent.CompletableFuture<ModSearchPage> mrF =
                         java.util.concurrent.CompletableFuture.supplyAsync(() -> {
-                            try { return modrinthSearch(q, facetList, index, offset, limit); }
+                            try { return modrinthSearch(q, facetList, index, offset, limit, kind); }
                             catch (Exception e) { return null; }
                         });
                 java.util.concurrent.CompletableFuture<ModSearchPage> cfF =
@@ -3729,7 +3911,8 @@ public final class MinecraftService {
     }
 
     /** Modrinth 单源搜索（同步）：facetList 每项形如 ["project_type:mod"]，由调用方拼好 */
-    private ModSearchPage modrinthSearch(String q, List<String> facetList, String index, int offset, int limit) throws Exception {
+    private ModSearchPage modrinthSearch(String q, List<String> facetList, String index, int offset, int limit,
+                                         String siteType) throws Exception {
         // Modrinth facets 是 JSON 数组的数组：外层还要包一层 []
         String facets = facetList.isEmpty() ? ""
                 : "&facets=" + java.net.URLEncoder.encode(
@@ -3759,7 +3942,7 @@ public final class MinecraftService {
                                 h.path("title").asText(""),
                                 h.path("description").asText(""),
                                 h.path("icon_url").asText(""),
-                                "https://modrinth.com/mod/" + h.path("slug").asText(h.path("project_id").asText("")),
+                                "https://modrinth.com/" + siteType + "/" + h.path("slug").asText(h.path("project_id").asText("")),
                                 h.path("author").asText(""),
                                 h.path("downloads").asLong(0),
                                 h.path("follows").asLong(0),
@@ -4016,8 +4199,252 @@ public final class MinecraftService {
         });
     }
 
-    /** 直接下载一个 URL 到 mods 目录。fileName 从 URL 自动提取（最后的文件名，URL 解码还原 + 等字符）。 */
-    public CompletableFuture<Path> downloadModByUrl(String downloadUrl, Path modsDir) {
+    /** 拉取项目在指定 MC 版本 + 加载器下的可用版本（最新在前），给 Fabric API 版本下拉用 */
+    public CompletableFuture<List<ModVersion>> listModVersions(String projectId, String mcVersion, String loader) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                StringBuilder sb = new StringBuilder("https://api.modrinth.com/v2/project/")
+                        .append(projectId).append("/version?");
+                List<String> parts = new ArrayList<>();
+                if (mcVersion != null && !mcVersion.isBlank())
+                    parts.add("game_versions=" + java.net.URLEncoder.encode(
+                            "[\"" + mcVersion + "\"]", StandardCharsets.UTF_8));
+                if (loader != null && !loader.isBlank())
+                    parts.add("loaders=" + java.net.URLEncoder.encode(
+                            "[\"" + loader + "\"]", StandardCharsets.UTF_8));
+                sb.append(String.join("&", parts));
+                HttpRequest req = HttpRequest.newBuilder().uri(URI.create(sb.toString()))
+                        .timeout(Duration.ofSeconds(15)).GET().build();
+                HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                if (resp.statusCode() != 200) throw new IOException("Modrinth HTTP " + resp.statusCode());
+                JsonNode arr = MAPPER.readTree(resp.body());
+                List<ModVersion> out = new ArrayList<>();
+                if (arr.isArray()) {
+                    for (JsonNode vn : arr) {
+                        JsonNode files = vn.get("files");
+                        if (files == null || !files.isArray() || files.size() == 0) continue;
+                        JsonNode file = files.get(0);
+                        for (JsonNode f : files) if (f.path("primary").asBoolean(false)) { file = f; break; }
+                        JsonNode gvs = vn.get("game_versions"), lds = vn.get("loaders");
+                        List<String> gvList = new ArrayList<>(), ldList = new ArrayList<>();
+                        if (gvs != null && gvs.isArray()) gvs.forEach(n -> gvList.add(n.asText()));
+                        if (lds != null && lds.isArray()) lds.forEach(n -> ldList.add(n.asText()));
+                        out.add(new ModVersion(
+                                vn.path("id").asText(""),
+                                vn.path("name").asText(""),
+                                vn.path("version_number").asText(""),
+                                vn.path("date_published").asText(""),
+                                vn.path("downloads").asLong(0),
+                                gvList, ldList,
+                                file.path("url").asText(),
+                                file.path("filename").asText("")));
+                    }
+                }
+                return out;
+            } catch (Exception e) {
+                throw new CompletionException(e);
+            }
+        });
+    }
+
+    /** Fabric API 各文件的 Loader 最低要求缓存：fileUrl → 版本号（"" = 未声明） */
+    private final Map<String, String> fabricApiMinLoaderCache = new ConcurrentHashMap<>();
+
+    /**
+     * 读取 Fabric API jar 内 fabric.mod.json 的 depends.fabricloader 最低版本。
+     * 返回如 "0.15.0"；未声明返回 ""。
+     */
+    public String fabricApiMinLoader(ModVersion v) throws Exception {
+        String url = v.fileUrl();
+        if (url == null || url.isBlank()) return "";
+        String cached = fabricApiMinLoaderCache.get(url);
+        if (cached != null) return cached;
+        // 同一份 jar 也发布在 Fabric 官方 maven 上，比 Modrinth CDN 稳定。
+        // 只取 jar 中央目录 + fabric.mod.json 条目（约 100KB），不下载整个 2MB jar，
+        // 否则慢网络下一次兼容性探测就要几十秒，界面会一直停在「加载中」。
+        List<String> urls = new ArrayList<>();
+        String ver = v.versionNumber() == null ? "" : v.versionNumber().trim();
+        if (ver.matches("[0-9][0-9A-Za-z.+_\\-]*")) {
+            String file = URLEncoder.encode(ver, StandardCharsets.UTF_8);   // "+" → %2B
+            urls.add("https://maven.fabricmc.net/net/fabricmc/fabric-api/fabric-api/"
+                    + file + "/fabric-api-" + file + ".jar");
+        }
+        urls.add(url);
+        String min = null;
+        for (String u : urls) {
+            try {
+                byte[] entry = fetchZipEntryPartial(u, "fabric.mod.json", Duration.ofSeconds(20));
+                if (entry != null) {
+                    min = fabricLoaderRequirement(entry);
+                    break;
+                }
+            } catch (Exception ignored) { }   // 该源不可用/不支持 Range，换下一个或回退整包
+        }
+        if (min == null) {
+            byte[] data = null;
+            Exception last = null;
+            for (String u : urls) {
+                try {
+                    data = downloadBytes(u, Duration.ofSeconds(60));   // 总分超时，连接挂死也能退出
+                    break;
+                } catch (Exception ex) {
+                    last = ex;
+                }
+            }
+            if (data == null) throw last != null ? last : new IOException("下载 Fabric API 失败");
+            byte[] entry = readZipEntry(data, "fabric.mod.json");
+            min = entry == null ? "" : fabricLoaderRequirement(entry);
+        }
+        fabricApiMinLoaderCache.put(url, min);
+        return min;
+    }
+
+    /** 从 fabric.mod.json 内容里取出 depends.fabricloader 的最低版本号（未声明返回 ""） */
+    private static String fabricLoaderRequirement(byte[] jsonBytes) throws IOException {
+        JsonNode dep = MAPPER.readTree(jsonBytes).path("depends").path("fabricloader");
+        String reqStr = dep.isArray()
+                ? (dep.size() > 0 ? dep.get(0).asText("") : "")
+                : dep.asText("");
+        Matcher m = Pattern.compile("([0-9]+(?:\\.[0-9]+)+)").matcher(reqStr);
+        return m.find() ? m.group(1) : "";
+    }
+
+    /**
+     * 用 HTTP Range 只取 jar 内某个条目：先读尾部拿 ZIP 中央目录，定位条目偏移后
+     * 再读局部头 + 压缩数据并解压。服务器不支持 Range（返回整包）时直接整包解析。
+     */
+    private byte[] fetchZipEntryPartial(String url, String entryName, Duration timeout) throws Exception {
+        Partial tail = httpRange(url, -1, 98303, timeout);   // 最后 96KB：EOCD + 中央目录
+        if (tail.full()) return readZipEntry(tail.data(), entryName);
+        int eocd = findEocd(tail.data());
+        if (eocd < 0) throw new IOException("ZIP EOCD 未找到");
+        long cdSize = le32(tail.data(), eocd + 12);
+        long cdOff = le32(tail.data(), eocd + 16);
+        int inTail = (int) (cdOff - tail.start());
+        byte[] cd;
+        if (inTail >= 0 && cdOff >= tail.start() && inTail + cdSize <= tail.data().length) {
+            cd = Arrays.copyOfRange(tail.data(), inTail, (int) (inTail + cdSize));
+        } else {
+            Partial p = httpRange(url, cdOff, cdOff + cdSize - 1, timeout);
+            if (p.full()) return readZipEntry(p.data(), entryName);
+            cd = p.data();
+        }
+        long localOff = -1, compSize = 0;
+        int method = 0;
+        for (int p = 0; p + 46 <= cd.length; ) {
+            if (le32(cd, p) != 0x02014b50) break;   // 中央目录条目签名
+            int nameLen = le16(cd, p + 28);
+            int extraLen = le16(cd, p + 30);
+            int commentLen = le16(cd, p + 32);
+            if (p + 46 + nameLen <= cd.length
+                    && new String(cd, p + 46, nameLen, StandardCharsets.UTF_8).equals(entryName)) {
+                method = le16(cd, p + 10);
+                compSize = le32(cd, p + 20);
+                localOff = le32(cd, p + 42);
+                break;
+            }
+            p += 46 + nameLen + extraLen + commentLen;
+        }
+        if (localOff < 0) return null;
+        long want = 30L + 4096L + compSize;   // 局部头 + 文件名/扩展字段 + 压缩数据
+        Partial p = httpRange(url, localOff, localOff + want - 1, timeout);
+        if (p.full()) return readZipEntry(p.data(), entryName);
+        byte[] b = p.data();
+        if (b.length < 30 || le32(b, 0) != 0x04034b50) throw new IOException("ZIP 局部头无效");
+        int dataStart = 30 + le16(b, 26) + le16(b, 28);
+        if (compSize > Integer.MAX_VALUE - dataStart || dataStart + compSize > b.length)
+            throw new IOException("ZIP 条目被截断");
+        byte[] comp = Arrays.copyOfRange(b, dataStart, (int) (dataStart + compSize));
+        if (method == 0) return comp;   // 未压缩
+        java.util.zip.Inflater inf = new java.util.zip.Inflater(true);   // 原始 deflate
+        try {
+            inf.setInput(comp);
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            while (!inf.finished()) {
+                int n = inf.inflate(buf);
+                if (n == 0) {
+                    if (inf.needsInput() || inf.needsDictionary()) break;
+                    continue;
+                }
+                bos.write(buf, 0, n);
+            }
+            return bos.toByteArray();
+        } finally {
+            inf.end();
+        }
+    }
+
+    /** 从整包 jar 字节中读出条目内容 */
+    private static byte[] readZipEntry(byte[] jar, String entryName) throws IOException {
+        try (ZipInputStream zis = new ZipInputStream(new ByteArrayInputStream(jar))) {
+            ZipEntry e;
+            while ((e = zis.getNextEntry()) != null)
+                if (entryName.equals(e.getName())) return zis.readAllBytes();
+        }
+        return null;
+    }
+
+    /** HTTP Range 请求结果：full = 服务器忽略 Range 返回了整包 */
+    private record Partial(byte[] data, long start, boolean full) {}
+
+    private static Partial httpRange(String url, long from, long to, Duration timeout) throws Exception {
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(url)).timeout(timeout).GET();
+        if (from >= 0 && to >= from) b.header("Range", "bytes=" + from + "-" + to);
+        else if (from >= 0) b.header("Range", "bytes=" + from + "-");
+        else if (to >= 0) b.header("Range", "bytes=-" + to);
+        HttpResponse<byte[]> resp = HTTP.send(b.build(), HttpResponse.BodyHandlers.ofByteArray());
+        int sc = resp.statusCode();
+        if (sc != 200 && sc != 206) throw new IOException("HTTP " + sc);
+        if (sc == 200) return new Partial(resp.body(), 0, true);   // 不支持 Range：整包
+        long start = -1;
+        String cr = resp.headers().firstValue("Content-Range").orElse("");
+        Matcher m = Pattern.compile("bytes\\s+(\\d+)-").matcher(cr);
+        if (m.find()) start = Long.parseLong(m.group(1));
+        else if (from >= 0) start = from;
+        if (start < 0) throw new IOException("Content-Range 缺失");
+        return new Partial(resp.body(), start, false);
+    }
+
+    private static int findEocd(byte[] b) {
+        int from = Math.max(0, b.length - 22 - 65535);
+        for (int i = b.length - 22; i >= from; i--)
+            if (le32(b, i) == 0x06054b50) return i;
+        return -1;
+    }
+
+    private static int le16(byte[] b, int p) {
+        return (b[p] & 0xFF) | ((b[p + 1] & 0xFF) << 8);
+    }
+
+    private static long le32(byte[] b, int p) {
+        return (b[p] & 0xFFL) | ((b[p + 1] & 0xFFL) << 8)
+                | ((b[p + 2] & 0xFFL) << 16) | ((b[p + 3] & 0xFFL) << 24);
+    }
+
+    /** 下载小文件到内存（BodyHandlers.ofByteArray 的超时覆盖整个响应体，避免读流挂死） */
+    private static byte[] downloadBytes(String url, Duration timeout) throws Exception {
+        HttpRequest req = HttpRequest.newBuilder(URI.create(url)).timeout(timeout).GET().build();
+        HttpResponse<byte[]> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofByteArray());
+        if (resp.statusCode() != 200) throw new IOException("下载 Fabric API 失败 HTTP " + resp.statusCode());
+        return resp.body();
+    }
+
+    /** selected 是否 >= min（按数字段比较） */
+    public static boolean versionAtLeast(String selected, String min) {
+        if (min == null || min.isBlank()) return true;
+        String[] a = selected.split("[^0-9]+");
+        String[] b = min.split("[^0-9]+");
+        int n = Math.max(a.length, b.length);
+        for (int i = 0; i < n; i++) {
+            int av = i < a.length ? parseIntSafe(a[i]) : 0;
+            int bv = i < b.length ? parseIntSafe(b[i]) : 0;
+            if (av != bv) return av > bv;
+        }
+        return true;
+    }
+
+    /** 直接下载一个 URL 到 mods 目录。fileName 从 URL 自动提取（最后的文件名，URL 解码还原 + 等字符）。 */    public CompletableFuture<Path> downloadModByUrl(String downloadUrl, Path modsDir) {
         return CompletableFuture.supplyAsync(() -> {
             try {
                 Files.createDirectories(modsDir);
