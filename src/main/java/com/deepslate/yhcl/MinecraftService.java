@@ -3046,13 +3046,36 @@ public final class MinecraftService {
      * 所以必须提供真正可用的 Java 8。优先走 BMCLAPI 镜像（国内快），失败再回官方源。
      */
     private String downloadJava8(Consumer<String> log) {
-        Path target = gameDir.resolve("cache").resolve("runtime").resolve("jdk8");
+        return downloadMojangJava(8, log);
+    }
+
+    /** 供界面调用：用户点「下载所需 Java」时，确保指定主版本的运行时可用（本地已有则直接返回） */
+    public String ensureJavaRuntime(int major, Consumer<String> log) {
+        int need = Math.max(8, major);
+        Path target = gameDir.resolve("cache").resolve("runtime").resolve("jdk" + need);
         Path exe = target.resolve("bin").resolve("java.exe");
         if (Files.isRegularFile(exe)) {
             JavaLocator.JavaInfo mi = JavaLocator.info(exe);
-            if (mi != null && mi.major == 8) return exe.toString();
+            if (mi != null && mi.major == need) return exe.toString();
         }
-        log.accept("本机没有 Java 8，正在自动下载 Mojang 官方 Java 8 运行时（仅首次，约 40MB）…");
+        JavaLocator.JavaInfo system = JavaLocator.pick(need);
+        if (system != null) return system.consoleExe().toString();
+        return downloadMojangJava(need, log);
+    }
+
+    /**
+     * 下载指定主版本的 Mojang 官方 Java 运行时到 gameDir/cache/runtime/jdk<major>。
+     * 从 windows-x64 清单里挑主版本号最接近（优先相等，其次最小的大于需求）的运行时，
+     * Java 8 / 17 / 21 等常见需求都能覆盖。优先 BMCLAPI 镜像，失败再走官方源。
+     */
+    private String downloadMojangJava(int major, Consumer<String> log) {
+        Path target = gameDir.resolve("cache").resolve("runtime").resolve("jdk" + major);
+        Path exe = target.resolve("bin").resolve("java.exe");
+        if (Files.isRegularFile(exe)) {
+            JavaLocator.JavaInfo mi = JavaLocator.info(exe);
+            if (mi != null && mi.major == major) return exe.toString();
+        }
+        log.accept("本机没有 Java " + major + "，正在自动下载 Mojang 官方运行时（仅首次，约 40MB）…");
         String[] bases = {"https://bmclapi2.bangbang93.com", "https://launchermeta.mojang.com"};
         JsonNode all = null;
         String usedBase = null;
@@ -3064,21 +3087,34 @@ public final class MinecraftService {
             } catch (Exception ignored) { }
         }
         if (all == null) {
-            log.accept("下载 Java 8 失败：无法获取运行时清单，请手动安装 Java 8 后在设置页重新扫描。");
+            log.accept("下载 Java " + major + " 失败：无法获取运行时清单，请手动安装后在设置页重新扫描。");
             return null;
         }
-        JsonNode arr = all.path("windows-x64").path("jre-legacy");
-        if (!arr.isArray() || arr.isEmpty()) {
-            log.accept("下载 Java 8 失败：运行时清单中没有 jre-legacy。");
+        // 在 windows-x64 的运行时里挑主版本最接近的：优先完全相等，其次取最小的大于需求的版本
+        JsonNode win = all.path("windows-x64");
+        JsonNode chosen = null;
+        int chosenMajor = Integer.MAX_VALUE;
+        Iterator<String> names = win.fieldNames();
+        while (names.hasNext()) {
+            JsonNode arr = win.get(names.next());
+            if (!arr.isArray() || arr.isEmpty()) continue;
+            JsonNode node = arr.get(0);
+            int m = javaVersionMajor(node.path("version").path("name").asText(""));
+            if (m < 8) continue;
+            if (m == major) { chosen = node; break; }
+            if (m > major && m < chosenMajor) { chosen = node; chosenMajor = m; }
+        }
+        if (chosen == null) {
+            log.accept("下载 Java " + major + " 失败：运行时清单中没有合适的版本。");
             return null;
         }
-        String manifestUrl = arr.get(0).path("manifest").path("url").asText("");
+        String manifestUrl = chosen.path("manifest").path("url").asText("");
         if (manifestUrl.isBlank()) return null;
         JsonNode files;
         try {
             files = MAPPER.readTree(fetchBytes(manifestUrl)).path("files");
         } catch (Exception e) {
-            log.accept("下载 Java 8 失败：" + e.getMessage());
+            log.accept("下载 Java " + major + " 失败：" + e.getMessage());
             return null;
         }
         int ok = 0, fail = 0;
@@ -3103,11 +3139,23 @@ public final class MinecraftService {
             }
         }
         if (Files.isRegularFile(exe)) {
-            log.accept("Java 8 已下载完成（" + ok + " 个文件）：" + target);
+            log.accept("Java " + major + " 已下载完成（" + ok + " 个文件）：" + target);
+            JavaLocator.addCached(target);
             return exe.toString();
         }
-        log.accept("Java 8 下载不完整（成功 " + ok + "，失败 " + fail + "），请手动安装 Java 8 后重试。");
+        log.accept("Java " + major + " 下载不完整（成功 " + ok + "，失败 " + fail + "），请手动安装后重试。");
         return null;
+    }
+
+    /** 解析 Mojang 运行时版本名的主版本号："1.8.0_402" → 8，"17.0.8" → 17 */
+    private static int javaVersionMajor(String ver) {
+        if (ver == null || ver.isBlank()) return -1;
+        try {
+            if (ver.startsWith("1.")) return Integer.parseInt(ver.split("\\.")[1]);
+            return Integer.parseInt(ver.split("[._+-]")[0]);
+        } catch (Exception e) {
+            return -1;
+        }
     }
 
     /** 读取一个小体积远程文件（JSON 清单等） */
@@ -3470,6 +3518,59 @@ public final class MinecraftService {
         JsonNode tex = MAPPER.readTree(decoded);
         String skinUrl = tex.path("textures").path("SKIN").path("url").asText("");
         if (skinUrl.isBlank()) throw new IOException("该账户没有设置皮肤");
+        downloadFile(skinUrl, file, null);
+        return file;
+    }
+
+    /**
+     * 拉取第三方（Yggdrasil / authlib-injector）账户皮肤到本地缓存，返回缓存路径；force=true 时强制重新下载。
+     * 依次尝试皮肤站的 sessionserver 兼容端点与 /api/profile 端点。
+     */
+    public Path fetchYggdrasilSkin(String apiBase, String uuid, boolean force) throws Exception {
+        if (uuid == null || uuid.isBlank()) throw new IOException("没有账户 UUID");
+        if (apiBase == null || apiBase.isBlank()) throw new IOException("没有皮肤站 API 地址");
+        String base = apiBase.replaceAll("/+$", "");
+        Path dir = gameDir.resolve("cache").resolve("skins");
+        Files.createDirectories(dir);
+        Path file = dir.resolve("ygg-" + uuid + ".png");
+        if (force) Files.deleteIfExists(file);
+        if (Files.exists(file) && Files.size(file) > 100) return file;
+
+        String json = null;
+        Exception last = null;
+        for (String url : List.of(base + "/sessionserver/session/minecraft/profile/" + uuid,
+                base + "/api/profile/" + uuid)) {
+            try {
+                HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+                        .timeout(Duration.ofSeconds(15))
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString("{}"))
+                        .build();
+                HttpResponse<String> resp = HTTP.send(req,
+                        HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                String body = resp.body();
+                if (resp.statusCode() / 100 == 2 && body != null && body.contains("textures")) {
+                    json = body;
+                    break;
+                }
+            } catch (Exception ex) {
+                last = ex;
+            }
+        }
+        if (json == null) {
+            throw new IOException("无法获取皮肤数据" + (last == null ? "" : "：" + last.getMessage()));
+        }
+        JsonNode root = MAPPER.readTree(json);
+        String b64 = "";
+        for (JsonNode p : root.path("properties")) {
+            if ("textures".equals(p.path("name").asText())) b64 = p.path("value").asText("");
+        }
+        if (b64.isBlank()) throw new IOException("该账户没有设置皮肤");
+        String decoded = new String(java.util.Base64.getDecoder().decode(b64), StandardCharsets.UTF_8);
+        JsonNode tex = MAPPER.readTree(decoded);
+        String skinUrl = tex.path("textures").path("SKIN").path("url").asText("");
+        if (skinUrl.isBlank()) throw new IOException("该账户没有设置皮肤");
+        if (skinUrl.startsWith("/")) skinUrl = base + skinUrl;
         downloadFile(skinUrl, file, null);
         return file;
     }

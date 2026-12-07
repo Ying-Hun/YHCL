@@ -126,6 +126,10 @@ public final class JavaLocator {
             roots.add(local + "\\Programs");
             roots.add(local + "\\Programs\\Eclipse Adoptium");
         }
+        // 官方启动器 / 其他启动器托管的运行时（.minecraft\runtime\jre-legacy、java-runtime-gamma 等），与 PCL2 扫描范围一致
+        String appdata = env("APPDATA", "");
+        if (!appdata.isBlank()) roots.add(appdata + "\\.minecraft\\runtime");
+        roots.add(userHome + "\\.minecraft\\runtime");
 
         for (String root : roots) {
             Path dir = Path.of(root);

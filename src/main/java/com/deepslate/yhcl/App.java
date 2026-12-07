@@ -150,6 +150,8 @@ public final class App extends Application {
     private ComboBox<String> installedVerBox;
     /** 上次选择的游戏版本 id：持久化到 config.json，下次启动自动选中 */
     private String lastVersionId = "";
+    /** 启动器更新提示方式：auto（自动下载）/ notify（显示提示）/ critical（仅重大漏洞更新）/ off（关闭） */
+    private String updateMode = "notify";
     private CheckBox autoJavaBox;
     /** 设置页滚动容器（全局搜索定位设置项时滚动用） */
     private ScrollPane settingsScroll;
@@ -277,7 +279,7 @@ public final class App extends Application {
     /* ---- 皮肤创作（一级页面） ---- */
     private VBox skinPage;
     private Canvas skinCanvas;
-    private static final int SKIN_ZOOM = 6;         // 画布缩放：64×64 → 384×384
+    private static final int SKIN_ZOOM = 3;         // 画布基础缩放：64×64 → 192×192（滚轮可再放大/缩小）
     private final int[] skinPixels = new int[64 * 64];   // 非预乘 ARGB 像素
     private ToggleButton skinToolPencil, skinToolEraser, skinToolPicker, skinToolFill;
     private ColorPicker skinColorPicker;
@@ -291,6 +293,14 @@ public final class App extends Application {
     private Canvas skin3dCanvas;
     private ToggleButton skinViewFlat, skinView3d;
     private double skinYaw = -26, skinPitch = 8, skinDragX, skinDragY;
+    /** 平面图/3D 视图的滚轮缩放倍数（作用于 Canvas 节点，鼠标坐标仍是本地坐标） */
+    private double skinViewZoom = 1.0;
+    /** 平面图右键拖动平移：按下时的场景坐标与画布原始位移 */
+    private double skinPanAnchorX, skinPanAnchorY, skinPanBaseX, skinPanBaseY;
+    /** 3D 视图右键拖动平移：同上 */
+    private double skin3dPanAnchorX, skin3dPanAnchorY, skin3dPanBaseX, skin3dPanBaseY;
+    /** 画布容器：用于限制平移范围（不让整张图被拖出可视区） */
+    private StackPane skinCanvasBox;
     private final Map<String, Image> skinFaceTexCache = new HashMap<>();
 
     /* ---- 联机模块：一级入口 + 樱花二级子页 ---- */
@@ -922,17 +932,72 @@ public final class App extends Application {
         });
     }
 
-    /** 启动后静默检查更新：有新版只 toast + 日志提示，不弹窗打扰；网络失败静默跳过 */
+    /** 启动后检查更新：按「更新提示」设置决定自动下载、弹窗提示、仅重大更新提示或完全关闭 */
     private void checkUpdateInBackground() {
+        if ("off".equals(updateMode)) return;
         pool.submit(() -> {
             try {
                 UpdateChecker.Latest l = UpdateChecker.check(Launcher.VERSION);
-                if (l != null) Platform.runLater(() -> {
-                    log("发现新版本 " + l.tag() + "（来源：" + l.source() + "），可在设置页「关于与更新」查看详情");
-                    showToast("发现新版本 " + l.tag() + "，设置页可查看详情", false);
+                if (l == null) return;
+                String mode = updateMode;
+                if ("off".equals(mode)) {
+                    log("发现新版本 " + l.tag() + "（已关闭更新提示），可在设置页手动检查");
+                    return;
+                }
+                if ("critical".equals(mode) && !isCriticalUpdate(l.tag())) {
+                    log("发现小版本更新 " + l.tag() + "（仅提示重大漏洞更新），已跳过提示");
+                    return;
+                }
+                if ("auto".equals(mode)) {
+                    log("发现新版本 " + l.tag() + "，按设置自动下载更新…");
+                    Platform.runLater(() -> autoApplyUpdate(l));
+                    return;
+                }
+                Platform.runLater(() -> {
+                    log("发现新版本 " + l.tag() + "（来源：" + l.source() + "），可立即更新");
+                    showUpdateFoundDialog(l);
                 });
             } catch (Exception ignored) { }   // 断网/仓库不可达时安静跳过，不影响正常使用
         });
+    }
+
+    /** 「有新版本时自动下载」：静默下载并替换 exe，完成后自动重启；失败则退回手动更新提示 */
+    private void autoApplyUpdate(UpdateChecker.Latest up) {
+        Path exe = currentExePath();
+        if (exe == null) {
+            showToast("发现新版本 " + up.tag() + "，设置页可手动更新", false);
+            return;
+        }
+        showToast("正在自动更新到 " + up.tag() + "…", false);
+        pool.submit(() -> {
+            Path tmp = exe.resolveSibling(exe.getFileName().toString() + ".new");
+            try {
+                UpdateChecker.download(up, tmp, (d, t) -> { });
+                long size = Files.size(tmp);
+                if (size < 3L * 1024 * 1024 || !isPeFile(tmp)) {   // 防止把错误页/半截文件当成 exe
+                    Files.deleteIfExists(tmp);
+                    throw new IOException("下载文件校验失败（" + size + " 字节）");
+                }
+                Files.move(tmp, exe, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                log("自动更新完成：" + exe + "（" + size + " 字节），准备重启");
+                Platform.runLater(() -> relaunchApplication(exe));
+            } catch (Exception e) {
+                try { Files.deleteIfExists(tmp); } catch (Exception ignored) { }
+                log("自动更新失败：" + e.getMessage() + "，可在设置页手动更新");
+                Platform.runLater(() -> showToast("自动更新失败，可在设置页手动更新", true));
+            }
+        });
+    }
+
+    /** 是否为重大更新：主/次版本号提升（如 0.1.x → 0.2.x、1.0） */
+    private static boolean isCriticalUpdate(String tag) {
+        java.util.regex.Matcher cur = java.util.regex.Pattern.compile("(\\d+)\\.(\\d+)")
+                .matcher(Launcher.VERSION);
+        java.util.regex.Matcher nw = java.util.regex.Pattern.compile("(\\d+)\\.(\\d+)").matcher(tag == null ? "" : tag);
+        if (!cur.find() || !nw.find()) return false;
+        int c1 = Integer.parseInt(cur.group(1)), c2 = Integer.parseInt(cur.group(2));
+        int n1 = Integer.parseInt(nw.group(1)), n2 = Integer.parseInt(nw.group(2));
+        return n1 > c1 || (n1 == c1 && n2 > c2);
     }
 
     /** FX 线程心跳（看门狗线程写） */
@@ -2933,7 +2998,10 @@ public final class App extends Application {
         Button importB = new Button("导入整合包…");
         importB.getStyleClass().add("ghost-btn");
         importB.setOnAction(e -> onImportModpack(importB));
-        HBox btns = new HBox(10, refreshB, importB);
+        Button openDirB = new Button("打开版本文件夹");
+        openDirB.getStyleClass().add("ghost-btn");
+        openDirB.setOnAction(e -> openVersionFolder());
+        HBox btns = new HBox(10, refreshB, importB, openDirB);
         btns.setAlignment(Pos.CENTER_LEFT);
 
         VBox panel = new VBox(16, head, scroll, btns);
@@ -2942,6 +3010,26 @@ public final class App extends Application {
         page.setPadding(new Insets(10));
         VBox.setVgrow(panel, Priority.ALWAYS);
         return page;
+    }
+
+    /** 打开当前所选版本的文件夹：开启版本隔离时是 versions/&lt;id&gt;，否则是游戏根目录 */
+    private void openVersionFolder() {
+        String id = currentVersionId();
+        if (id == null) {
+            showToast("请先选择一个版本，再打开版本文件夹", true);
+            return;
+        }
+        Path dir = isolationFor(id)
+                ? mc.gameDir.resolve("versions").resolve(id)
+                : mc.gameDir;
+        try {
+            Files.createDirectories(dir);
+            java.awt.Desktop.getDesktop().open(dir.toFile());
+            log("已打开版本文件夹：" + dir);
+        } catch (Exception ex) {
+            log("打开版本文件夹失败：" + ex.getMessage());
+            showToast("无法打开版本文件夹", true);
+        }
     }
 
     /** 重新填充版本分组：NeoForge / Forge / Fabric / 常规版本 */
@@ -3244,7 +3332,21 @@ public final class App extends Application {
 
     /** 内置更新日志（新版本在顶部追加；与 Launcher.VERSION 对齐） */
     private static final String CHANGELOG = """
-            v0.1.11beta（当前）
+            v0.1.12beta（当前）
+            · 新增：设置页「更新提示」模式（有新版本自动下载 / 显示提示 / 仅重大漏洞更新 / 关闭更新提示）
+            · 新增：关闭更新提示前弹出红色警告确认，避免误关后收不到修复
+            · 新增：没有可用 Java 时启动器可一键下载便携 JRE 21 并直接进入，不再被挡在门外
+            · 新增：进游戏缺 Java 的弹窗提供「打开 Java 官网」与「下载对应 Java」两个按钮
+            · 新增：Java 搜索范围扩展到官方启动器托管运行时（.minecraft\\runtime）
+            · 新增：版本选择页「打开版本文件夹」按钮
+            · 新增：皮肤「当前皮肤」支持读取正版 / 第三方账户正在使用的皮肤
+            · 新增：皮肤 3D 预览渲染外层（夹克 / 袖子 / 裤腿层）
+            · 优化：皮肤平面图改为白底网格，支持滚轮缩放、右键平移，3D 视图右键拖动
+            · 修复：Java 缺失提示窗四周黑边（关闭 DWM 边框/阴影并重绘背景）
+            · 修复：设置页下拉菜单选项浅色文字看不清
+            · 修复：皮肤 3D 模型左右侧面贴图反了
+
+            v0.1.11beta
             · 新增：崩溃报告分析（游戏异常退出后自动解析最新报告并弹窗给出原因与建议）
             · 新增：数据包下载（搜索/详情/下载到指定存档的 datapacks）
             · 新增：Mod / 整合包 / 光影 / 材质包搜索支持中文、英文、拼音互搜（自动翻译后检索）
@@ -3547,6 +3649,7 @@ public final class App extends Application {
         page.setManaged(true);
         i18nDiagLeft = 30;   // 本轮漏翻诊断预算
         translateTree(page);   // 页面按需入树：首次显示时补翻（构建时 t() 只覆盖部分文案，未入树页面全树翻译够不到）
+        hardenComboPopups(page);   // 页面首次入树后才扫得到内部下拉框（启动时未入树的页面会漏加固）
         currentPage = page;
         currentPageName = name;
         animateIn(page);
@@ -6030,6 +6133,8 @@ public final class App extends Application {
         for (Node n : root.getChildrenUnmodifiable()) {
             if (n instanceof Parent p) hardenComboPopups(p);
         }
+        // ScrollPane 的 content 在皮肤创建前不在 children 里（设置页等滚动页会被漏掉）
+        if (root instanceof ScrollPane sp && sp.getContent() instanceof Parent p) hardenComboPopups(p);
     }
 
     /** ComboBox 下拉弹层是独立 Scene，但 cell 的 CSS 父链会连回所属控件，
@@ -6038,6 +6143,8 @@ public final class App extends Application {
      *  收起时显示的按钮 cell（setButtonCell）不在此列，保持主题字色。 */
     @SuppressWarnings({"unchecked", "rawtypes"})
     private static void hardenComboPopup(ComboBox<?> cb) {
+        if (Boolean.TRUE.equals(cb.getProperties().get("yhclComboPopupHardened"))) return;   // 只加固一次
+        cb.getProperties().put("yhclComboPopupHardened", Boolean.TRUE);
         ComboBox raw = (ComboBox) cb;
         javafx.util.Callback old = raw.getCellFactory();
         raw.setCellFactory(lv -> {
@@ -8812,6 +8919,50 @@ public final class App extends Application {
         changelogBtn.setOnAction(e -> showChangelogDialog());
         HBox aboutBtns = new HBox(10, checkUpdBtn, changelogBtn);
         aboutBtns.setAlignment(Pos.CENTER_LEFT);
+        // 更新提示方式（下拉）：自动下载 / 显示提示 / 仅重大漏洞更新 / 关闭
+        Label updModeTip = new Label("更新提示");
+        updModeTip.getStyleClass().add("muted");
+        javafx.scene.control.ComboBox<String> updModeBox = new javafx.scene.control.ComboBox<>(
+                javafx.collections.FXCollections.observableArrayList(
+                        "有新版本时自动下载", "有新版本时显示提示",
+                        "仅在重大漏洞更新时显示提示", "关闭更新提示"));
+        updModeBox.getStyleClass().add("dark-combo");
+        updModeBox.setPrefWidth(230);
+        updModeBox.setValue(switch (updateMode) {
+            case "auto" -> "有新版本时自动下载";
+            case "critical" -> "仅在重大漏洞更新时显示提示";
+            case "off" -> "关闭更新提示";
+            default -> "有新版本时显示提示";
+        });
+        updModeBox.setOnAction(e -> {
+            String newMode = switch (updModeBox.getValue()) {
+                case "有新版本时自动下载" -> "auto";
+                case "仅在重大漏洞更新时显示提示" -> "critical";
+                case "关闭更新提示" -> "off";
+                default -> "notify";
+            };
+            // 关闭更新提示：先弹红色警告确认，取消则还原为原来的选项
+            if ("off".equals(newMode) && !"off".equals(updateMode)) {
+                boolean ok = confirmWarning(
+                        "若选择此项，即使在启动器将来出现严重问题时，你也无法获取更新并获得修复。\n"
+                                + "例如，如果官方修改了登录方式，从而导致现有启动器无法登录，"
+                                + "你可能就会因为无法更新而无法开始游戏。\n\n"
+                                + "一般选择「仅在重大漏洞更新时显示提示」就可以让你尽量不受打扰了。\n"
+                                + "除非你在制作服务器整合包，或时常手动更新启动器，否则极度不推荐选择此项！");
+                if (!ok) {
+                    updModeBox.setValue(switch (updateMode) {
+                        case "auto" -> "有新版本时自动下载";
+                        case "critical" -> "仅在重大漏洞更新时显示提示";
+                        default -> "有新版本时显示提示";
+                    });
+                    return;
+                }
+            }
+            updateMode = newMode;
+            saveConfig();
+        });
+        HBox updModeRow = new HBox(10, updModeTip, updModeBox);
+        updModeRow.setAlignment(Pos.CENTER_LEFT);
         /* ---- 界面语言（切换后重启生效） ---- */
         Label langTip = new Label(I18n.t("界面语言"));
         langTip.getStyleClass().add("muted");
@@ -8835,7 +8986,7 @@ public final class App extends Application {
         langRow.setVisible(false);   // 语言切换入口暂时隐藏（词条补全中）；恢复：下方 aboutCard 里加回 langRow
         langRow.setManaged(false);
 
-        VBox aboutCard = new VBox(10, aboutTip, curVerLb, aboutBtns);
+        VBox aboutCard = new VBox(10, aboutTip, curVerLb, aboutBtns, updModeRow);
         aboutCard.getStyleClass().add("card");
 
         /* ---- 设置备份（导出 / 导入 config.json） ---- */
@@ -9093,7 +9244,7 @@ public final class App extends Application {
     private VBox buildSkin() {
         Label title = new Label("皮肤");
         title.getStyleClass().add("h2");
-        Label sub = new Label("64×64 像素皮肤编辑器：左键绘制、右键取色，保存后立即应用到离线皮肤与首页头像");
+        Label sub = new Label("64×64 像素皮肤编辑器：左键绘制、右键拖动平移，保存后立即应用到离线皮肤与首页头像");
         sub.getStyleClass().addAll("muted", "small");
         sub.setWrapText(true);
 
@@ -9141,8 +9292,18 @@ public final class App extends Application {
         skinCanvas = new Canvas(64 * SKIN_ZOOM, 64 * SKIN_ZOOM);
         skinCanvas.setCursor(Cursor.CROSSHAIR);
         skinCanvas.setOnMousePressed(e -> {
+            if (e.getButton() == MouseButton.SECONDARY) {   // 右键拖动平移画布
+                skinPanAnchorX = e.getSceneX();
+                skinPanAnchorY = e.getSceneY();
+                skinPanBaseX = skinCanvas.getTranslateX();
+                skinPanBaseY = skinCanvas.getTranslateY();
+                skinLastX = -1;
+                skinLastY = -1;
+                skinCanvas.setCursor(Cursor.CLOSED_HAND);
+                return;
+            }
             int x = skinPointX(e.getX()), y = skinPointY(e.getY());
-            if (e.getButton() == MouseButton.SECONDARY || "picker".equals(skinTool())) {
+            if ("picker".equals(skinTool())) {
                 pickSkinColor(x, y);
                 return;
             }
@@ -9159,6 +9320,12 @@ public final class App extends Application {
             updateSkinStatus(x, y);
         });
         skinCanvas.setOnMouseDragged(e -> {
+            if (e.isSecondaryButtonDown()) {   // 右键拖动：平移整张皮肤图
+                skinCanvas.setTranslateX(skinPanBaseX + e.getSceneX() - skinPanAnchorX);
+                skinCanvas.setTranslateY(skinPanBaseY + e.getSceneY() - skinPanAnchorY);
+                clampSkinPan();
+                return;
+            }
             int x = skinPointX(e.getX()), y = skinPointY(e.getY());
             updateSkinStatus(x, y);
             if (!e.isPrimaryButtonDown()) return;
@@ -9174,6 +9341,7 @@ public final class App extends Application {
         skinCanvas.setOnMouseReleased(e -> {
             skinLastX = -1;
             skinLastY = -1;
+            skinCanvas.setCursor(Cursor.CROSSHAIR);
         });
         skinCanvas.setOnMouseMoved(e -> updateSkinStatus(skinPointX(e.getX()), skinPointY(e.getY())));
         skinCanvas.setOnMouseExited(e -> updateSkinStatusHint());
@@ -9182,11 +9350,25 @@ public final class App extends Application {
         skin3dCanvas.setCursor(Cursor.OPEN_HAND);
         skin3dCanvas.setVisible(false);
         skin3dCanvas.setOnMousePressed(e -> {
+            if (e.getButton() == MouseButton.SECONDARY) {   // 右键拖动平移 3D 模型
+                skin3dPanAnchorX = e.getSceneX();
+                skin3dPanAnchorY = e.getSceneY();
+                skin3dPanBaseX = skin3dCanvas.getTranslateX();
+                skin3dPanBaseY = skin3dCanvas.getTranslateY();
+                skin3dCanvas.setCursor(Cursor.MOVE);
+                return;
+            }
             skinDragX = e.getX();
             skinDragY = e.getY();
             skin3dCanvas.setCursor(Cursor.CLOSED_HAND);
         });
         skin3dCanvas.setOnMouseDragged(e -> {
+            if (e.isSecondaryButtonDown()) {   // 右键拖动：平移模型位置
+                skin3dCanvas.setTranslateX(skin3dPanBaseX + e.getSceneX() - skin3dPanAnchorX);
+                skin3dCanvas.setTranslateY(skin3dPanBaseY + e.getSceneY() - skin3dPanAnchorY);
+                clampSkinPan();
+                return;
+            }
             skinYaw += (e.getX() - skinDragX) * 0.7;
             skinPitch = Math.max(-35, Math.min(35, skinPitch + (e.getY() - skinDragY) * 0.4));
             skinDragX = e.getX();
@@ -9195,16 +9377,29 @@ public final class App extends Application {
         });
         skin3dCanvas.setOnMouseReleased(e -> skin3dCanvas.setCursor(Cursor.OPEN_HAND));
         skin3dCanvas.setOnMouseClicked(e -> {
-            if (e.getClickCount() == 2) {
+            if (e.getButton() == MouseButton.PRIMARY && e.getClickCount() == 2) {
                 skinYaw = -26;
                 skinPitch = 8;
+                resetSkinView();   // 双击复位视角、缩放与平移
                 renderSkin3d();
             }
         });
+        installSkinViewZoom(skinCanvas);
+        installSkinViewZoom(skin3dCanvas);
+        skinViewZoom = 1.0;   // 页面重建时画布尺寸重置，缩放倍数同步复位
 
         StackPane canvasBox = new StackPane(skinCanvas, skin3dCanvas);
         canvasBox.setPadding(new Insets(10));
         canvasBox.setStyle("-fx-background-color: rgba(8, 18, 24, 0.5); -fx-background-radius: 14;");
+        // 滚轮放大后画布会超出卡片：裁剪到卡片范围，避免盖住其他控件
+        Rectangle canvasClip = new Rectangle();
+        canvasClip.widthProperty().bind(canvasBox.widthProperty());
+        canvasClip.heightProperty().bind(canvasBox.heightProperty());
+        canvasBox.setClip(canvasClip);
+        // 画布固定高度：禁止父布局把它压扁（否则画布会溢出卡片、盖住下方文字）；宽度可随卡片伸展，画布居中
+        canvasBox.setMinSize(Region.USE_PREF_SIZE, Region.USE_PREF_SIZE);
+        canvasBox.setMaxSize(Double.MAX_VALUE, Region.USE_PREF_SIZE);
+        skinCanvasBox = canvasBox;
 
         viewGroup.selectedToggleProperty().addListener((o, ov, nv) -> {
             if (nv == null && ov != null) {
@@ -9214,6 +9409,7 @@ public final class App extends Application {
             boolean d3 = nv == skinView3d;
             skinCanvas.setVisible(!d3);
             skin3dCanvas.setVisible(d3);
+            resetSkinView();   // 切视图复位缩放/平移，保证另一个视图看到完整模型
             if (d3) renderSkin3d();
             else redrawSkin();
             updateSkinStatusHint();
@@ -9231,12 +9427,12 @@ public final class App extends Application {
 
         /* ---- 右侧：预览 ---- */
         skinHeadPreview = new ImageView();
-        skinHeadPreview.setFitWidth(64);
-        skinHeadPreview.setFitHeight(64);
+        skinHeadPreview.setFitWidth(40);
+        skinHeadPreview.setFitHeight(40);
         skinHeadPreview.setSmooth(false);
         skinBodyPreview = new ImageView();
-        skinBodyPreview.setFitWidth(64);
-        skinBodyPreview.setFitHeight(128);
+        skinBodyPreview.setFitWidth(40);
+        skinBodyPreview.setFitHeight(80);
         skinBodyPreview.setSmooth(false);
         Label headLb = new Label("头像");
         headLb.getStyleClass().addAll("muted-2", "small");
@@ -9250,9 +9446,9 @@ public final class App extends Application {
         pvRow.setAlignment(Pos.CENTER_LEFT);
         Label pvTitle = new Label("预览");
         pvTitle.getStyleClass().add("h2");
-        VBox previewCard = new VBox(10, pvTitle, pvRow);
+        VBox previewCard = new VBox(8, pvTitle, pvRow);
         previewCard.getStyleClass().add("card");
-        previewCard.setStyle("-fx-padding: 14;");
+        previewCard.setStyle("-fx-padding: 10;");
 
         /* ---- 右侧：模板 ---- */
         Label tplTitle = new Label("模板");
@@ -9271,9 +9467,9 @@ public final class App extends Application {
         importBtn.getStyleClass().add("ghost-btn");
         importBtn.setMaxWidth(Double.MAX_VALUE);
         importBtn.setOnAction(e -> onSkinEditorImport());
-        VBox tplCard = new VBox(10, tplTitle, tplGrid, importBtn);
+        VBox tplCard = new VBox(8, tplTitle, tplGrid, importBtn);
         tplCard.getStyleClass().add("card");
-        tplCard.setStyle("-fx-padding: 14;");
+        tplCard.setStyle("-fx-padding: 10;");
 
         /* ---- 右侧：保存 ---- */
         Label saveTitle = new Label("保存");
@@ -9289,11 +9485,11 @@ public final class App extends Application {
         skinSavedNote = new Label();
         skinSavedNote.getStyleClass().addAll("muted-2", "small");
         skinSavedNote.setWrapText(true);
-        VBox saveCard = new VBox(10, saveTitle, applyBtn, exportBtn, skinSavedNote);
+        VBox saveCard = new VBox(8, saveTitle, applyBtn, exportBtn, skinSavedNote);
         saveCard.getStyleClass().add("card");
-        saveCard.setStyle("-fx-padding: 14;");
+        saveCard.setStyle("-fx-padding: 10;");
 
-        VBox right = new VBox(10, previewCard, tplCard, saveCard);
+        VBox right = new VBox(6, previewCard, tplCard, saveCard);
         right.setPrefWidth(286);
         right.setMinWidth(266);
 
@@ -9304,13 +9500,61 @@ public final class App extends Application {
         VBox panel = new VBox(body);
         panel.getStyleClass().add("panel");
         panel.setStyle("-fx-padding: 16;");
-        ScrollPane scroll = new ScrollPane(panel);
-        wrapScroll(scroll);
-        VBox page = new VBox(scroll);
-        VBox.setVgrow(scroll, Priority.ALWAYS);
-
+        panel.setMaxSize(Double.MAX_VALUE, Double.MAX_VALUE);
+        VBox.setVgrow(panel, Priority.ALWAYS);
         initSkinEditor();
-        return page;
+        return panel;
+    }
+
+    /** 平面图 / 3D 画布共用滚轮缩放：以画布中心为锚点，范围 0.75×～2.5× */
+    private void installSkinViewZoom(Canvas canvas) {
+        canvas.setOnScroll(e -> {
+            if (e.getDeltaY() == 0) return;
+            double next = skinViewZoom * (e.getDeltaY() > 0 ? 1.12 : 1 / 1.12);
+            skinViewZoom = Math.max(0.75, Math.min(2.5, next));
+            if (skinCanvas != null) {
+                skinCanvas.setScaleX(skinViewZoom);
+                skinCanvas.setScaleY(skinViewZoom);
+            }
+            if (skin3dCanvas != null) {
+                skin3dCanvas.setScaleX(skinViewZoom);
+                skin3dCanvas.setScaleY(skinViewZoom);
+            }
+            if (skinViewZoom <= 1.0) {   // 缩小到完整可见：居中
+                if (skinCanvas != null) { skinCanvas.setTranslateX(0); skinCanvas.setTranslateY(0); }
+                if (skin3dCanvas != null) { skin3dCanvas.setTranslateX(0); skin3dCanvas.setTranslateY(0); }
+            } else {
+                clampSkinPan();
+            }
+            e.consume();
+        });
+    }
+
+    /** 复位缩放与平移，恢复完整视图（切换平面图/3D 时调用，避免另一个视图被裁掉） */
+    private void resetSkinView() {
+        skinViewZoom = 1.0;
+        for (Canvas c : new Canvas[]{skinCanvas, skin3dCanvas}) {
+            if (c == null) continue;
+            c.setScaleX(1);
+            c.setScaleY(1);
+            c.setTranslateX(0);
+            c.setTranslateY(0);
+        }
+    }
+
+    /** 限制平移范围：放大后不允许把画布边缘拖进可视区，防止头/腿被拖出视野 */
+    private void clampSkinPan() {
+        if (skinCanvasBox == null) return;
+        double boxW = Math.max(1, skinCanvasBox.getWidth() - 20);
+        double boxH = Math.max(1, skinCanvasBox.getHeight() - 20);
+        double size = 64.0 * SKIN_ZOOM * skinViewZoom;
+        double maxX = Math.max(0, (size - boxW) / 2);
+        double maxY = Math.max(0, (size - boxH) / 2);
+        for (Canvas c : new Canvas[]{skinCanvas, skin3dCanvas}) {
+            if (c == null) continue;
+            c.setTranslateX(Math.max(-maxX, Math.min(maxX, c.getTranslateX())));
+            c.setTranslateY(Math.max(-maxY, Math.min(maxY, c.getTranslateY())));
+        }
     }
 
     private ToggleButton skinToolBtn(String text, ToggleGroup g, boolean sel) {
@@ -9337,12 +9581,15 @@ public final class App extends Application {
         return b;
     }
 
-    /** 打开皮肤页时的初始画布：优先已保存/导入的自定义皮肤，否则 Steve */
+    /** 打开皮肤页时的初始画布：优先已保存/导入的自定义皮肤，否则 Steve；登录账户时再异步换成账户皮肤 */
     private void initSkinEditor() {
         Image img = currentSkinImage();
         if (img != null) loadSkinImage(img);
         redrawSkin();
         updateSkinSavedNote();
+        boolean loggedIn = !accountToken.isBlank()
+                && ("microsoft".equals(accountType) || "yggdrasil".equals(accountType));
+        if (loggedIn) loadCurrentSkinAsync();
     }
 
     /** 读入一张皮肤图（支持 64×64 / 64×32 及同比例高清），64×32 自动镜像补齐左臂左腿 */
@@ -9406,10 +9653,16 @@ public final class App extends Application {
             skinEditorStatus.setText("模板：空白画布 · 可以直接开始画");
             return;
         }
-        Image img;
-        if ("steve".equals(kind)) img = skinResource("steve.png");
-        else if ("alex".equals(kind)) img = skinResource("alex.png");
-        else img = currentSkinImage();
+        if ("current".equals(kind)) {   // 当前皮肤：登录账户时异步拉取账户皮肤
+            loadCurrentSkinAsync();
+            return;
+        }
+        Image img = "steve".equals(kind) ? skinResource("steve.png") : skinResource("alex.png");
+        applySkinTemplateImage(img, "steve".equals(kind) ? "Steve" : "Alex");
+    }
+
+    /** 把一张皮肤图应用到编辑画布（带撤销记录） */
+    private void applySkinTemplateImage(Image img, String label) {
         if (img == null || img.isError()) {
             showToast("模板加载失败", true);
             return;
@@ -9417,9 +9670,34 @@ public final class App extends Application {
         pushSkinUndo();
         if (loadSkinImage(img)) {
             redrawSkin();
-            skinEditorStatus.setText("模板：" + ("steve".equals(kind) ? "Steve"
-                    : "alex".equals(kind) ? "Alex" : "当前皮肤"));
+            skinEditorStatus.setText("模板：" + label);
         }
+    }
+
+    /** 当前皮肤：正版/第三方登录时取账户正在使用的皮肤；否则用导入的自定义皮肤或默认皮肤 */
+    private void loadCurrentSkinAsync() {
+        boolean ms = !accountToken.isBlank() && "microsoft".equals(accountType);
+        boolean ygg = !accountToken.isBlank() && "yggdrasil".equals(accountType);
+        if (!ms && !ygg) {
+            applySkinTemplateImage(currentSkinImage(), "当前皮肤");
+            return;
+        }
+        String uuid = accountUuid, api = authApi;
+        skinEditorStatus.setText("模板：正在获取账户当前皮肤…");
+        pool.submit(() -> {
+            Image got = null;
+            try {
+                Path p = ms ? mc.fetchSkin(uuid, true) : mc.fetchYggdrasilSkin(api, uuid, true);
+                Image t = new Image(p.toUri().toString());
+                if (!t.isError()) got = t;
+            } catch (Exception ignored) {
+            }
+            final Image img = got;
+            Platform.runLater(() -> {
+                if (img != null) applySkinTemplateImage(img, "当前皮肤（账户）");
+                else applySkinTemplateImage(currentSkinImage(), "当前皮肤");
+            });
+        });
     }
 
     private String skinTool() {
@@ -9526,15 +9804,11 @@ public final class App extends Application {
         skinFaceTexCache.clear();   // 像素变了：3D 面贴图缓存失效
         GraphicsContext g = skinCanvas.getGraphicsContext2D();
         int size = 64 * SKIN_ZOOM;
+        g.setTransform(1, 0, 0, 1, 0, 0);
         g.clearRect(0, 0, size, size);
-        // 透明区域棋盘格
-        int cs = SKIN_ZOOM * 2;
-        for (int y = 0; y < size; y += cs) {
-            for (int x = 0; x < size; x += cs) {
-                g.setFill(((x / cs) + (y / cs)) % 2 == 0 ? Color.web("#233440") : Color.web("#1a2830"));
-                g.fillRect(x, y, cs, cs);
-            }
-        }
+        // 白色底 + 方格子（贴近常见皮肤编辑器的观感，避免深色底影响对皮肤颜色的判断）
+        g.setFill(Color.WHITE);
+        g.fillRect(0, 0, size, size);
         // 像素
         for (int y = 0; y < 64; y++) {
             for (int x = 0; x < 64; x++) {
@@ -9548,7 +9822,7 @@ public final class App extends Application {
         // 1px 网格 + 每 8px 分区线
         g.setLineWidth(1);
         for (int i = 0; i <= 64; i++) {
-            g.setStroke(i % 8 == 0 ? Color.rgb(255, 255, 255, 0.30) : Color.rgb(255, 255, 255, 0.09));
+            g.setStroke(i % 8 == 0 ? Color.rgb(120, 132, 142, 0.55) : Color.rgb(150, 160, 170, 0.35));
             double p = i * SKIN_ZOOM + 0.5;
             g.strokeLine(p, 0, p, size);
             g.strokeLine(0, p, size, p);
@@ -9653,22 +9927,40 @@ public final class App extends Application {
                 new int[]{40, 0, 48, 0, 32, 8, 40, 8, 48, 8, 56, 8}));   // 帽子/第二层
         list.add(new SkinBox(0, 18, 0, 8, 12, 4, 8, 12, 4,
                 new int[]{20, 16, 28, 16, 16, 20, 20, 20, 28, 20, 32, 20}));
+        // 身体外层（夹克层）
+        list.add(new SkinBox(0, 18, 0, 8.4, 12.4, 4.4, 8, 12, 4,
+                new int[]{20, 32, 28, 32, 16, 36, 20, 36, 28, 36, 32, 36}));
         if (skinSlimModel()) {
             // Alex 细臂：臂宽 3，贴图区 14×16（右臂 40,16 起；左臂 32,48 起）
             list.add(new SkinBox(-5.5, 18, 0, 3, 12, 4, 3, 12, 4,
                     new int[]{44, 16, 47, 16, 40, 20, 44, 20, 47, 20, 51, 20}));
             list.add(new SkinBox(5.5, 18, 0, 3, 12, 4, 3, 12, 4,
                     new int[]{36, 48, 39, 48, 32, 52, 36, 52, 39, 52, 43, 52}));
+            // 细臂外层
+            list.add(new SkinBox(-5.5, 18, 0, 3.4, 12.4, 4.4, 3, 12, 4,
+                    new int[]{44, 32, 47, 32, 40, 36, 44, 36, 47, 36, 51, 36}));
+            list.add(new SkinBox(5.5, 18, 0, 3.4, 12.4, 4.4, 3, 12, 4,
+                    new int[]{52, 48, 55, 48, 48, 52, 52, 52, 55, 52, 59, 52}));
         } else {
             list.add(new SkinBox(-6, 18, 0, 4, 12, 4, 4, 12, 4,
                     new int[]{44, 16, 48, 16, 40, 20, 44, 20, 48, 20, 52, 20}));
             list.add(new SkinBox(6, 18, 0, 4, 12, 4, 4, 12, 4,
                     new int[]{36, 48, 40, 48, 32, 52, 36, 52, 40, 52, 44, 52}));
+            // 手臂外层（袖子层）
+            list.add(new SkinBox(-6, 18, 0, 4.4, 12.4, 4.4, 4, 12, 4,
+                    new int[]{44, 32, 48, 32, 40, 36, 44, 36, 48, 36, 52, 36}));
+            list.add(new SkinBox(6, 18, 0, 4.4, 12.4, 4.4, 4, 12, 4,
+                    new int[]{52, 48, 56, 48, 48, 52, 52, 52, 56, 52, 60, 52}));
         }
         list.add(new SkinBox(-2, 6, 0, 4, 12, 4, 4, 12, 4,
                 new int[]{4, 16, 8, 16, 0, 20, 4, 20, 8, 20, 12, 20}));
         list.add(new SkinBox(2, 6, 0, 4, 12, 4, 4, 12, 4,
                 new int[]{20, 48, 24, 48, 16, 52, 20, 52, 24, 52, 28, 52}));
+        // 腿部外层（裤腿层）
+        list.add(new SkinBox(-2, 6, 0, 4.4, 12.4, 4.4, 4, 12, 4,
+                new int[]{4, 32, 8, 32, 0, 36, 4, 36, 8, 36, 12, 36}));
+        list.add(new SkinBox(2, 6, 0, 4.4, 12.4, 4.4, 4, 12, 4,
+                new int[]{4, 48, 8, 48, 0, 52, 4, 52, 8, 52, 12, 52}));
         return list;
     }
 
@@ -9681,7 +9973,7 @@ public final class App extends Application {
         g.clearRect(0, 0, size, size);
         g.setImageSmoothing(false);
 
-        double scale = 9.6;
+        double scale = (64.0 * SKIN_ZOOM) / 40.0;   // 随画布尺寸缩放模型（256 画布对应 6.4）
         double cx = size / 2.0;
         double cy = size / 2.0 + 8;
         double feetY = cy + 16 * scale;
@@ -9709,6 +10001,29 @@ public final class App extends Application {
                     (a[2] + b[2] + c[2]) / 3));
         }
         projs.sort((a, b) -> Double.compare(a.z(), b.z()));   // 远的先画
+        // 自适应缩放：若模型投影超出画布（窗口/画布较小时），整体缩小到留边距，保证头脚完整可见
+        double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE, maxX = -Double.MAX_VALUE, maxY = -Double.MAX_VALUE;
+        for (SkinProj p : projs) {
+            minX = Math.min(minX, Math.min(p.x0(), Math.min(p.x1(), p.x2())));
+            maxX = Math.max(maxX, Math.max(p.x0(), Math.max(p.x1(), p.x2())));
+            minY = Math.min(minY, Math.min(p.y0(), Math.min(p.y1(), p.y2())));
+            maxY = Math.max(maxY, Math.max(p.y0(), Math.max(p.y1(), p.y2())));
+        }
+        if (!projs.isEmpty()) {
+            double fit = Math.min(1, Math.min((size - 8) / Math.max(1, maxX - minX),
+                    (size - 8) / Math.max(1, maxY - minY)));
+            if (fit < 1) {
+                List<SkinProj> fitted = new ArrayList<>(projs.size());
+                for (SkinProj p : projs) {
+                    fitted.add(new SkinProj(p.tex,
+                            cx + (p.x0() - cx) * fit, cy + (p.y0() - cy) * fit,
+                            cx + (p.x1() - cx) * fit, cy + (p.y1() - cy) * fit,
+                            cx + (p.x2() - cx) * fit, cy + (p.y2() - cy) * fit,
+                            p.z()));
+                }
+                projs = fitted;
+            }
+        }
         for (SkinProj p : projs) drawSkinFace(g, p);
         g.setTransform(1, 0, 0, 1, 0, 0);
     }
@@ -9736,14 +10051,15 @@ public final class App extends Application {
         out.add(new SkinFace(skinFaceTex(t[2], t[3], b.tw, b.td),
                 new double[]{x0, y0, z1}, new double[]{x1, y0, z1}, new double[]{x0, y0, z0},
                 new double[]{0, -1, 0}));
-        // 右侧 / 正面 / 左侧 / 背面
-        out.add(new SkinFace(skinFaceTex(t[4], t[5], b.td, b.th),
+        // 右侧（-X，角色右侧）/ 正面 / 左侧（+X，角色左侧）/ 背面
+        // 贴图里 (0,8) 列是角色右侧、(16,8) 列是角色左侧；模型 +X 是角色左边，所以两侧贴图必须交叉对应
+        out.add(new SkinFace(skinFaceTex(t[8], t[9], b.td, b.th),
                 new double[]{x1, y1, z1}, new double[]{x1, y1, z0}, new double[]{x1, y0, z1},
                 new double[]{1, 0, 0}));
         out.add(new SkinFace(skinFaceTex(t[6], t[7], b.tw, b.th),
                 new double[]{x0, y1, z1}, new double[]{x1, y1, z1}, new double[]{x0, y0, z1},
                 new double[]{0, 0, 1}));
-        out.add(new SkinFace(skinFaceTex(t[8], t[9], b.td, b.th),
+        out.add(new SkinFace(skinFaceTex(t[4], t[5], b.td, b.th),
                 new double[]{x0, y1, z0}, new double[]{x0, y1, z1}, new double[]{x0, y0, z0},
                 new double[]{-1, 0, 0}));
         out.add(new SkinFace(skinFaceTex(t[10], t[11], b.tw, b.th),
@@ -9803,9 +10119,9 @@ public final class App extends Application {
     private void updateSkinStatusHint() {
         if (skinEditorStatus == null) return;
         if (skinView3d != null && skinView3d.isSelected()) {
-            skinEditorStatus.setText("3D 模型 · 按住左键拖动旋转，双击复位；切到「平面图」可继续绘制");
+            skinEditorStatus.setText("3D 模型 · 左键拖动旋转，右键拖动平移，双击复位，滚轮缩放；切到「平面图」可继续绘制");
         } else {
-            skinEditorStatus.setText("铅笔 · 左键绘制，右键取色；撤销/重做可回退每一步");
+            skinEditorStatus.setText("铅笔 · 左键绘制，右键拖动平移，滚轮缩放；撤销/重做可回退每一步");
         }
     }
 
@@ -11615,7 +11931,7 @@ public final class App extends Application {
 
         Label head = new Label(title);
         head.getStyleClass().add("h2");
-        Label sub = new Label("安装完成后重新打开启动器即可");
+        Label sub = new Label("可选择手动安装，或由启动器直接下载");
         sub.getStyleClass().addAll("small", "muted");
         VBox headBox = new VBox(3, head, sub);
         HBox header = new HBox(12, badge, headBox);
@@ -11626,19 +11942,47 @@ public final class App extends Application {
         tip.setWrapText(true);
         tip.setMaxWidth(430);
 
-        Label note = new Label("点击「打开官网下载」会用浏览器打开 Eclipse Adoptium 官方网站"
-                + "（Temurin 是官方 OpenJDK 发行版）。");
+        Label note = new Label("「打开 Java 官网」会用浏览器打开 Eclipse Adoptium 官方下载页；"
+                + "「下载 Java N」会直接把 Mojang 官方的对应版本运行时下载到启动器目录，完成后重新点「启动游戏」即可。"
+                        .replace("N", String.valueOf(requiredMajor > 0 ? requiredMajor : 21)));
         note.getStyleClass().addAll("small", "muted");
         note.setWrapText(true);
         note.setMaxWidth(430);
 
-        Button open = new Button("打开官网下载");
-        open.getStyleClass().add("accent-btn");
+        int need = requiredMajor > 0 ? requiredMajor : 21;
+        Button open = new Button("打开 Java 官网");
+        open.getStyleClass().add("ghost-btn");
         open.setOnAction(e -> openJavaOfficial(requiredMajor));
-        Button close = new Button("我知道了");
-        close.getStyleClass().add("ghost-btn");
-        close.setOnAction(e -> st.close());
-        HBox btns = new HBox(10, open, close);
+        Button dl = new Button("下载 Java " + need);
+        dl.getStyleClass().add("accent-btn");
+        dl.setOnAction(e -> {
+            dl.setDisable(true);
+            open.setDisable(true);
+            dl.setText("正在下载…");
+            pool.submit(() -> {
+                String got = null;
+                try {
+                    got = mc.ensureJavaRuntime(need, App.this::log);
+                } catch (Exception ex) {
+                    log("下载 Java " + need + " 失败：" + ex.getMessage());
+                }
+                final String ok = got;
+                Platform.runLater(() -> {
+                    if (ok != null) {
+                        JavaLocator.clearCache();
+                        showToast("Java " + need + " 已就绪，请再次点击「启动游戏」", false);
+                        log("Java " + need + " 已安装：" + ok);
+                        st.close();
+                    } else {
+                        dl.setDisable(false);
+                        open.setDisable(false);
+                        dl.setText("下载 Java " + need);
+                        showToast("Java 下载失败，请改用「打开 Java 官网」手动安装", true);
+                    }
+                });
+            });
+        });
+        HBox btns = new HBox(10, open, dl);
         btns.setAlignment(Pos.CENTER_RIGHT);
 
         VBox box = new VBox(16, header, tip, note, btns);
@@ -11667,6 +12011,32 @@ public final class App extends Application {
     }
 
     /**
+     * 更新弹窗左侧圆形徽标：箭头用填充图形绘制（够大够粗，不依赖字体字重）。
+     * arrow = true 显示向上箭头，false 显示信息图标。
+     */
+    private StackPane updateBadge(boolean arrow) {
+        StackPane badge = new StackPane();
+        badge.setMinSize(44, 44);
+        badge.setPrefSize(44, 44);
+        badge.setMaxSize(44, 44);
+        badge.setStyle("-fx-background-color: linear-gradient(from 0% 0% to 100% 100%, #2dd4bf, #0d9488);"
+                + " -fx-background-radius: 22;");
+        if (arrow) {
+            SVGPath p = new SVGPath();
+            p.setContent("M12 2 L4 10 L8.6 10 L8.6 21 L15.4 21 L15.4 10 L20 10 Z");
+            p.setFill(Color.WHITE);
+            p.setScaleX(1.45);
+            p.setScaleY(1.45);
+            badge.getChildren().add(p);
+        } else {
+            Label i = new Label("i");
+            i.setStyle("-fx-text-fill: white; -fx-font-size: 23px; -fx-font-weight: 900;");
+            badge.getChildren().add(i);
+        }
+        return badge;
+    }
+
+    /**
      * 更新提示弹窗：与启动器同风格的浅色卡片 + 圆角徽标；
      * pageUrl 非空时显示「打开发布页」（一键浏览器打开）与「稍后再说」，为空时只显示「我知道了」。
      */
@@ -11681,10 +12051,7 @@ public final class App extends Application {
         st.setTitle("检查更新");
         st.setResizable(false);
 
-        Label badge = new Label(pageUrl != null ? "↑" : "i");
-        badge.setStyle("-fx-background-color: linear-gradient(from 0% 0% to 100% 100%, #2dd4bf, #0d9488);"
-                + " -fx-background-radius: 16; -fx-text-fill: white; -fx-font-size: 20px;"
-                + " -fx-font-weight: 900; -fx-min-width: 36; -fx-min-height: 36; -fx-alignment: center;");
+        StackPane badge = updateBadge(pageUrl != null);
 
         Label head = new Label(title);
         head.getStyleClass().add("h2");
@@ -11756,10 +12123,7 @@ public final class App extends Application {
         st.setTitle("检查更新");
         st.setResizable(false);
 
-        Label badge = new Label("↑");
-        badge.setStyle("-fx-background-color: linear-gradient(from 0% 0% to 100% 100%, #2dd4bf, #0d9488);"
-                + " -fx-background-radius: 16; -fx-text-fill: white; -fx-font-size: 20px;"
-                + " -fx-font-weight: 900; -fx-min-width: 36; -fx-min-height: 36; -fx-alignment: center;");
+        StackPane badge = updateBadge(true);
 
         Label head = new Label("发现新版本 " + up.tag());
         head.getStyleClass().add("h2");
@@ -13271,6 +13635,7 @@ public final class App extends Application {
     static final class Config {
         public String gameDir = "";
         public String lastVersion = "";           // 上次选择的游戏版本 id（启动时自动选中）
+        public String updateMode = "notify";      // 更新提示方式：auto | notify | critical | off
         public String javaPath = "";
         public boolean autoJava = true;
         public boolean useMirror = true;
@@ -13535,6 +13900,7 @@ public final class App extends Application {
                 }
                 if (c.gameDir != null && !c.gameDir.isBlank()) mc.gameDir = Path.of(c.gameDir);
                 lastVersionId = c.lastVersion == null ? "" : c.lastVersion;
+                updateMode = c.updateMode == null ? "notify" : c.updateMode;
                 mc.javaPath = c.javaPath == null ? "" : c.javaPath;
                 mc.autoJava = c.autoJava;
                 // 下载设置（旧配置没有源选择字段时按 useMirror 折算）
@@ -13717,6 +14083,7 @@ public final class App extends Application {
             Config c = new Config();
             c.gameDir = mc.gameDir.toString();
             c.lastVersion = lastVersionId;
+            c.updateMode = updateMode;
             c.javaPath = mc.javaPath;
             c.autoJava = mc.autoJava;
             c.useMirror = mc.fileSourceMode.contains("mirror");   // 兼容旧版配置字段
