@@ -3,6 +3,7 @@ package com.deepslate.yhcl;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
@@ -82,7 +83,14 @@ public final class JavaLocator {
         }
 
         // 2) 无缓存（首次启动）或缓存全失效：全盘扫描，结果写回缓存文件
-        List<JavaInfo> out = fullScan();
+        //    扫描失败（外部命令输出异常等）不能让启动器直接崩掉，退化为「没找到 Java」
+        List<JavaInfo> out;
+        try {
+            out = fullScan();
+        } catch (RuntimeException ex) {
+            System.err.println("[JavaLocator] fullScan failed: " + ex);
+            out = new ArrayList<>();
+        }
         writeCacheFile(out);
         cache = out;
         return cache;
@@ -98,12 +106,17 @@ public final class JavaLocator {
         String jh = System.getenv("JAVA_HOME");
         if (jh != null && !jh.isBlank()) homes.add(Path.of(jh));
 
-        // 3) PATH 上的 java（where java）
+        // 3) PATH 上的 java（where java）：找不到时 where 会输出「信息: 用提供的模式无法找到文件。」
+        //    之类的提示行（中文系统还是 GBK 乱码），绝不能当成路径，否则 Path.of 抛异常导致启动即崩
         for (String s : runCapture("where", "java")) {
-            Path exe = Path.of(s.trim());
-            if (!Files.exists(exe)) continue;
-            Path bin = exe.toAbsolutePath().getParent();
-            if (bin != null && bin.getFileName().toString().equalsIgnoreCase("bin"))
+            String line = s.trim();
+            if (!line.toLowerCase(Locale.ROOT).endsWith("java.exe")) continue;
+            Path exe;
+            try { exe = Path.of(line); } catch (InvalidPathException bad) { continue; }
+            if (!exe.isAbsolute() || !Files.isRegularFile(exe)) continue;
+            Path bin = exe.getParent();
+            if (bin != null && bin.getFileName() != null
+                    && bin.getFileName().toString().equalsIgnoreCase("bin"))
                 homes.add(bin.getParent());
         }
 
@@ -157,7 +170,8 @@ public final class JavaLocator {
             for (String line : runCapture("reg", "query", key, "/s")) {
                 Matcher m = regPat.matcher(line);
                 if (!m.find()) continue;
-                Path cand = Path.of(m.group(1).trim());
+                Path cand;
+                try { cand = Path.of(m.group(1).trim()); } catch (InvalidPathException bad) { continue; }
                 if (Files.exists(cand.resolve("bin").resolve("javaw.exe"))) homes.add(cand);
                 else if (Files.exists(cand.resolve("javaw.exe"))) homes.add(cand.getParent());
             }
