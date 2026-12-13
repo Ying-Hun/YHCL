@@ -4260,7 +4260,29 @@ public final class MinecraftService {
     public record ModVersion(
             String id, String name, String versionNumber, String datePublished,
             long downloads, List<String> gameVersions, List<String> loaders,
-            String fileUrl, String fileName) {}
+            String fileUrl, String fileName, List<String> requiredDeps) {}
+
+    /** Modrinth 版本 JSON 里 dependency_type=required 的项目 id */
+    private static List<String> requiredProjectIds(JsonNode vn) {
+        List<String> deps = new ArrayList<>();
+        for (JsonNode d : vn.path("dependencies")) {
+            if ("required".equals(d.path("dependency_type").asText(""))) {
+                String pid = d.path("project_id").asText("");
+                if (!pid.isBlank()) deps.add(pid);
+            }
+        }
+        return deps;
+    }
+
+    /** CurseForge 文件 JSON 里 relationType=3（必装）的 Mod id */
+    private static List<String> requiredCfModIds(JsonNode d) {
+        List<String> deps = new ArrayList<>();
+        for (JsonNode dep : d.path("dependencies")) {
+            long id = dep.path("modId").asLong(0);
+            if (id > 0 && dep.path("relationType").asInt(0) == 3) deps.add(String.valueOf(id));
+        }
+        return deps;
+    }
 
     /** 拉取项目全部版本列表（/project/{id}/version 不带过滤参数，由用户在二级页自己挑版本）。 */
     public CompletableFuture<List<ModVersion>> listModVersions(String projectId) {
@@ -4290,7 +4312,8 @@ public final class MinecraftService {
                                 vn.path("downloads").asLong(0),
                                 gvList, ldList,
                                 file.path("url").asText(),
-                                file.path("filename").asText("")));
+                                file.path("filename").asText(""),
+                                requiredProjectIds(vn)));
                     }
                 }
                 return out;
@@ -4338,7 +4361,8 @@ public final class MinecraftService {
                                 vn.path("downloads").asLong(0),
                                 gvList, ldList,
                                 file.path("url").asText(),
-                                file.path("filename").asText("")));
+                                file.path("filename").asText(""),
+                                requiredProjectIds(vn)));
                     }
                 }
                 return out;
@@ -4613,12 +4637,98 @@ public final class MinecraftService {
                             d.path("fileDate").asText(""),
                             0, vlist, llist,
                             cfFileUrls(fid, fileName, cfProjectId).get(0),
-                            fileName));
+                            fileName,
+                            requiredCfModIds(d)));
                 }
                 return out;
             } catch (Exception e) {
                 throw new CompletionException(e);
             }
+        });
+    }
+
+    /** 解析 Modrinth 项目概要（前置 Mod 卡片用）：按传入 id 顺序返回，失败项跳过 */
+    public CompletableFuture<List<ModSearchResult>> resolveModrinthProjects(List<String> ids) {
+        return CompletableFuture.supplyAsync(() -> {
+            List<ModSearchResult> out = new ArrayList<>();
+            if (ids == null || ids.isEmpty()) return out;
+            try {
+                String list = ids.stream().map(id -> "\"" + id + "\"")
+                        .collect(java.util.stream.Collectors.joining(","));
+                String url = "https://api.modrinth.com/v2/projects?ids="
+                        + java.net.URLEncoder.encode("[" + list + "]", StandardCharsets.UTF_8);
+                HttpRequest req = HttpRequest.newBuilder().uri(URI.create(url))
+                        .timeout(Duration.ofSeconds(10)).GET().build();
+                HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                if (resp.statusCode() != 200) return out;
+                Map<String, ModSearchResult> byId = new HashMap<>();
+                for (JsonNode d : MAPPER.readTree(resp.body())) {
+                    List<String> cats = new ArrayList<>(), gvs = new ArrayList<>(), lds = new ArrayList<>();
+                    for (JsonNode c : d.path("categories")) cats.add(c.asText(""));
+                    for (JsonNode g : d.path("game_versions")) gvs.add(g.asText(""));
+                    for (JsonNode l : d.path("loaders")) lds.add(l.asText(""));
+                    String slug = d.path("slug").asText("");
+                    byId.put(d.path("id").asText(""), new ModSearchResult(
+                            d.path("id").asText(""),
+                            d.path("title").asText(""),
+                            d.path("description").asText(""),
+                            d.path("icon_url").asText(""),
+                            slug.isBlank() ? "" : "https://modrinth.com/mod/" + slug,
+                            "",   // 作者需另请求 team 接口，前置卡片不展示
+                            d.path("downloads").asLong(0),
+                            d.path("followers").asLong(0),
+                            d.path("updated").asText(""),
+                            cats, gvs, lds, ""));
+                }
+                for (String id : ids) {
+                    ModSearchResult r = byId.get(id);
+                    if (r != null) out.add(r);
+                }
+            } catch (Exception ignored) { }
+            return out;
+        });
+    }
+
+    /** 解析 CurseForge 项目概要（前置 Mod 卡片用）：逐个请求镜像，失败项跳过 */
+    public CompletableFuture<List<ModSearchResult>> resolveCfProjects(List<String> cfIds) {
+        return CompletableFuture.supplyAsync(() -> {
+            List<ModSearchResult> out = new ArrayList<>();
+            if (cfIds == null || cfIds.isEmpty()) return out;
+            for (String id : cfIds) {
+                try {
+                    HttpRequest req = HttpRequest.newBuilder()
+                            .uri(URI.create("https://mod.mcimirror.top/curseforge/v1/mods/" + id))
+                            .timeout(Duration.ofSeconds(8)).GET().build();
+                    HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                    if (resp.statusCode() != 200) continue;
+                    JsonNode d = MAPPER.readTree(resp.body()).path("data");
+                    if (d.isMissingNode() || d.isNull()) continue;
+                    List<String> cats = new ArrayList<>(), gvs = new ArrayList<>(), lds = new ArrayList<>();
+                    for (JsonNode c : d.path("categories")) {
+                        String nm = c.path("name").asText("");
+                        if (!nm.isBlank()) cats.add(nm);
+                    }
+                    JsonNode lf = d.path("latestFiles");
+                    if (lf.isArray() && lf.size() > 0) {
+                        for (JsonNode gv : lf.get(0).path("gameVersions")) {
+                            String s = gv.asText("");
+                            if (s.matches("\\d+\\.\\d+(\\.\\d+)?")) gvs.add(s);
+                            else if (!s.isBlank()) lds.add(s.toLowerCase(Locale.ROOT));
+                        }
+                    }
+                    String slug = d.path("slug").asText(id);
+                    String author = d.path("authors").isArray() && d.path("authors").size() > 0
+                            ? d.path("authors").get(0).path("name").asText("") : "";
+                    out.add(new ModSearchResult(
+                            "", d.path("name").asText(""), d.path("summary").asText(""),
+                            d.path("logo").path("url").asText(""),
+                            "https://www.curseforge.com/minecraft/mc-mods/" + slug,
+                            author, d.path("downloadCount").asLong(0), 0,
+                            d.path("dateModified").asText(""),
+                            cats, gvs, lds, id));
+                } catch (Exception ignored) { }
+            }
+            return out;
         });
     }
 

@@ -21,6 +21,7 @@ import javafx.geometry.Bounds;
 import javafx.geometry.Insets;
 import javafx.geometry.Point2D;
 import javafx.geometry.Pos;
+import javafx.geometry.Side;
 import javafx.geometry.VPos;
 import javafx.scene.CacheHint;
 import javafx.scene.Cursor;
@@ -305,13 +306,6 @@ public final class App extends Application {
 
     /* ---- 联机模块：一级入口 + 樱花二级子页 ---- */
     private VBox frpHubPage;
-    /** 直连联机页（UPnP/IPv6，零下载） */
-    private VBox directPage;
-    private Label directStatusLb, directMapStatusLb;
-    private TextField directPortField, directAddrField;
-    private Button directMapBtn;
-    private final LanTunnel directTunnel = new LanTunnel();
-    private volatile boolean directMapped;
 
     /* ---- 联机（陶瓦 Terracotta）页 ---- */
     private VBox terraPage;
@@ -344,6 +338,13 @@ public final class App extends Application {
             preLaunchCmd = "", gcMode = "g1", offlineSkin = "random",
             customSkinFile = "", customBgFile = "";
     private double customBgDim = 0.35;   // 背景暗色蒙版不透明度 0~0.8
+    /** 背景图自适应方式：smart | center | fit | stretch | tile | topLeft | topRight | bottomLeft | bottomRight */
+    private String bgFitMode = "smart";
+    private ComboBox<String> bgFitBox;
+    private static final String[] BG_FIT_TEXTS = { "智能", "居中", "适应", "拉伸", "平铺",
+            "居于左上", "居于右上", "居于左下", "居于右下" };
+    private static final String[] BG_FIT_KEYS = { "smart", "center", "fit", "stretch", "tile",
+            "topLeft", "topRight", "bottomLeft", "bottomRight" };
     private String musicFile = "";        // 背景音乐单曲路径（导入后位于 YHCL/music/）
     private String musicDir = "";         // 音乐文件夹（优先于单曲：扫描建播放列表）
     private double musicVolume = 0.5;     // 背景音乐音量 0~1
@@ -691,7 +692,6 @@ public final class App extends Application {
         verSelPage = buildVerSelPage();
         downloadPage = buildDownloadPage();
         frpPage = buildFrp();
-        directPage = buildDirect();
         terraPage = buildTerra();
         voxPage = buildVox();
         frpHubPage = buildFrpHub();
@@ -1956,6 +1956,47 @@ public final class App extends Application {
         }
     }
 
+    /** 按自适应方式构建背景：智能=铺满(cover)，另有居中/适应/拉伸/平铺/四角定位 */
+    private Background buildBg(Image img) {
+        String mode = bgFitMode == null ? "smart" : bgFitMode;
+        BackgroundRepeat rep = BackgroundRepeat.NO_REPEAT;
+        BackgroundPosition pos = BackgroundPosition.CENTER;
+        BackgroundSize size;
+        switch (mode) {
+            case "center" -> size = autoBgSize();
+            case "fit" -> size = new BackgroundSize(BackgroundSize.AUTO, BackgroundSize.AUTO, false, false, true, false);
+            case "stretch" -> size = new BackgroundSize(1, 1, true, true, false, false);
+            case "tile" -> { rep = BackgroundRepeat.REPEAT; pos = BackgroundPosition.DEFAULT; size = autoBgSize(); }
+            case "topLeft" -> { pos = bgCorner(false, false); size = autoBgSize(); }
+            case "topRight" -> { pos = bgCorner(true, false); size = autoBgSize(); }
+            case "bottomLeft" -> { pos = bgCorner(false, true); size = autoBgSize(); }
+            case "bottomRight" -> { pos = bgCorner(true, true); size = autoBgSize(); }
+            default -> size = new BackgroundSize(1, 1, true, true, false, true);   // 智能：cover 居中
+        }
+        return new Background(new BackgroundImage(img, rep, rep, pos, size));
+    }
+
+    /** 图片原始尺寸 */
+    private static BackgroundSize autoBgSize() {
+        return new BackgroundSize(BackgroundSize.AUTO, BackgroundSize.AUTO, false, false, false, false);
+    }
+
+    private static BackgroundPosition bgCorner(boolean right, boolean bottom) {
+        return new BackgroundPosition(
+                right ? Side.RIGHT : Side.LEFT, 0, true,
+                bottom ? Side.BOTTOM : Side.TOP, 0, true);
+    }
+
+    private static String bgFitText(String key) {
+        for (int i = 0; i < BG_FIT_KEYS.length; i++) if (BG_FIT_KEYS[i].equals(key)) return BG_FIT_TEXTS[i];
+        return BG_FIT_TEXTS[0];
+    }
+
+    private static String bgFitKey(String text) {
+        for (int i = 0; i < BG_FIT_TEXTS.length; i++) if (BG_FIT_TEXTS[i].equals(text)) return BG_FIT_KEYS[i];
+        return BG_FIT_KEYS[0];
+    }
+
     /** 应用自定义背景图：成功显示图+蒙版并隐藏光斑，失败回退默认 */
     private void applyCustomBg() {
         if (bgLayer == null) return;
@@ -2000,10 +2041,7 @@ public final class App extends Application {
             // 用 BackgroundImage API 直接铺背景：旧方案把路径拼进 CSS url()，
             // 一旦 URI 含转义字符/中文等导致 CSS 解析失败，probe 能加载但背景显示为空（“选了图但背景没变”）
             bgLayer.setStyle(null);
-            bgLayer.setBackground(new Background(new BackgroundImage(probe,
-                    BackgroundRepeat.NO_REPEAT, BackgroundRepeat.NO_REPEAT,
-                    BackgroundPosition.CENTER,
-                    new BackgroundSize(1, 1, true, true, false, true))));   // cover 居中
+            bgLayer.setBackground(buildBg(probe));
         } else {
             bgLayer.setStyle(null);
             bgLayer.setBackground(null);
@@ -3659,9 +3697,12 @@ public final class App extends Application {
         applyAdaptiveTextColors();   // 新页面背景上的文字跟随背景配色
         if (page == settingsPage) updateGlMemLabels();
         if (page == terraPage) ensureTerraTool();   // 点开陶瓦模块即开始下载工具
-        if (page == downloadHubPage && downloadHubContentHolder != null
-                && downloadHubContentHolder.getChildren().isEmpty()) {
-            switchDownloadHubTab("versions");   // 子页被单独显示过（节点被移走）时补回默认 Tab
+        if (page == downloadHubPage && downloadHubContentHolder != null) {
+            if (downloadHubContentHolder.getChildren().isEmpty()) {
+                switchDownloadHubTab("versions");   // 子页被单独显示过（节点被移走）时补回默认 Tab
+            } else {
+                syncDownloadHubTabSelection();   // 上方 Tab 跟随实际内容，避免选中项与页面不一致
+            }
         }
         if (page == downloadPage) { refreshDownload(); hideBall(); }
         else if (mc.monitor.running()) showBall();   // 离开详情页时若下载仍在进行，重新弹出悬浮球
@@ -3998,7 +4039,6 @@ public final class App extends Application {
         verSelPage = buildVerSelPage();
         downloadPage = buildDownloadPage();
         frpPage = buildFrp();
-        directPage = buildDirect();
         terraPage = buildTerra();
         voxPage = buildVox();
         frpHubPage = buildFrpHub();
@@ -4099,7 +4139,6 @@ public final class App extends Application {
         if (p == skinPage) return "skin";
         if (p == frpPage) return "frp";
         if (p == frpHubPage) return "frphub";
-        if (p == directPage) return "direct";
         if (p == terraPage) return "terra";
         if (p == voxPage) return "vox";
         if (p == downloadPage) return "dl";
@@ -4125,7 +4164,6 @@ public final class App extends Application {
             case "skin" -> skinPage;
             case "frp" -> frpPage;
             case "frphub" -> frpHubPage;
-            case "direct" -> directPage;
             case "terra" -> terraPage;
             case "vox" -> voxPage;
             case "dl" -> downloadPage;
@@ -4191,7 +4229,7 @@ public final class App extends Application {
                 || page == versionsPage || page == detailPage) b = railDl;
         else if (page == shotsPage) b = railShots;
         else if (page == skinPage) b = railSkin;
-        else if (page == frpHubPage || page == frpPage || page == directPage
+        else if (page == frpHubPage || page == frpPage
                 || page == terraPage || page == voxPage) b = railFrp;
         else if (page == settingsPage) b = railSett;
         else if (page == logsPage) b = railLogs;
@@ -6043,6 +6081,7 @@ public final class App extends Application {
     /** Tab 切换：显示 versionsPage 或 modDlPage */
     private void switchDownloadHubTab(String which) {
         if (downloadHubContentHolder == null) return;
+        selectDownloadHubTab(which);   // 内容切换时同步上方 Tab 选中项（程序切页也不留旧高亮）
         if ("favorites".equals(which)) {
             if (favPage == null) favPage = buildFavPage();
             downloadHubContentHolder.getChildren().setAll(favPage);
@@ -6075,6 +6114,44 @@ public final class App extends Application {
             Platform.runLater(() -> {
                 if (manifestCache.isEmpty()) onLoadManifest();   // 点开版本下载自动拉取版本清单
             });
+        }
+    }
+
+    /** 上方 Tab 选中项切到 which 对应的按钮（setSelected 不触发 onAction，不会递归切页） */
+    private void selectDownloadHubTab(String which) {
+        ToggleButton b = switch (which) {
+            case "mods" -> dlHubTabMods;
+            case "modpack" -> dlHubTabPack;
+            case "shader" -> dlHubTabShader;
+            case "resourcepack" -> dlHubTabRes;
+            case "datapack" -> dlHubTabData;
+            case "favorites" -> dlHubTabFav;
+            default -> dlHubTabVers;
+        };
+        selectToggle(b);
+    }
+
+    /** 按内容容器里实际显示的页面校正上方 Tab 选中项：回到下载模块时不会停留在旧 Tab */
+    private void syncDownloadHubTabSelection() {
+        if (downloadHubContentHolder == null || downloadHubContentHolder.getChildren().isEmpty()) return;
+        Node cur = downloadHubContentHolder.getChildren().get(0);
+        ToggleButton b;
+        if (cur == versionsPage) b = dlHubTabVers;
+        else if (cur == modDlPage) b = dlHubTabMods;
+        else if (favPage != null && cur == favPage) b = dlHubTabFav;
+        else if (packModpack != null && cur == packModpack.page) b = dlHubTabPack;
+        else if (packShader != null && cur == packShader.page) b = dlHubTabShader;
+        else if (packRes != null && cur == packRes.page) b = dlHubTabRes;
+        else if (packData != null && cur == packData.page) b = dlHubTabData;
+        else return;
+        selectToggle(b);
+    }
+
+    /** 选中指定 Toggle 按钮：与当前选中项不一致时才切换 */
+    private static void selectToggle(ToggleButton b) {
+        if (b != null && b.getToggleGroup() != null
+                && b.getToggleGroup().getSelectedToggle() != b) {
+            b.setSelected(true);
         }
     }
 
@@ -7614,18 +7691,36 @@ public final class App extends Application {
 
     /** 单击卡片进入二级页：Mod 简介 + 版本列表（PCL2 风格），在版本行里挑版本下载 */
     private void onModOpenDetail(MinecraftService.ModSearchResult item) {
+        onModOpenDetail(item, false);
+    }
+
+    /** 打开 Mod 详情；backToFavorites = 从收藏页进来，返回时回到收藏页而不是 Mod 列表 */
+    private void onModOpenDetail(MinecraftService.ModSearchResult item, boolean backToFavorites) {
+        // 记录当前视图，供「返回」恢复上一页（Mod 列表 / 上一个 Mod 详情）
+        final Node prevContent = modDlScroll.getContent();
+        final HBox prevTargetRow = (prevContent != null && prevContent != modDlListContent
+                && prevContent instanceof VBox pv && pv.getChildren().size() > 2
+                && pv.getChildren().get(2) instanceof HBox h) ? h : null;
+
         // 「下载到」控件搬到二级页（JavaFX 节点只有一个父容器，切换页面时挪动）
         modDlFilterRow.getChildren().removeAll(modDlTargetTip, modDlTargetVer, modDlBrowseBtn);
         HBox detailTargetRow = new HBox(8, modDlTargetTip, modDlTargetVer, modDlBrowseBtn);
         detailTargetRow.setAlignment(Pos.CENTER_LEFT);
 
-        Button backBtn = new Button("← 返回列表");
+        Button backBtn = new Button("← 返回");
         backBtn.getStyleClass().add("ghost-btn");
         backBtn.setOnAction(e -> {
-            modDlFilterRow.getChildren().addAll(modDlTargetTip, modDlTargetVer, modDlBrowseBtn);
-            modDlScroll.setContent(modDlListContent);
+            // 返回上一页：控件放回上一页的「下载到」行，并恢复上一页内容
+            if (prevTargetRow != null) {
+                prevTargetRow.getChildren().setAll(modDlTargetTip, modDlTargetVer, modDlBrowseBtn);
+            } else {
+                modDlFilterRow.getChildren().addAll(modDlTargetTip, modDlTargetVer, modDlBrowseBtn);
+            }
+            Node back = prevContent == null ? modDlListContent : prevContent;
+            modDlScroll.setContent(back);
             modDlScroll.setVvalue(0);
-            animateIn(modDlListContent);
+            animateIn(back);
+            if (backToFavorites) switchDownloadHubTab("favorites");
         });
 
         /* ---- Mod 简介卡 ---- */
@@ -7671,7 +7766,8 @@ public final class App extends Application {
         verStatus.getStyleClass().addAll("muted", "small");
         VBox verGroupsBox = new VBox(10);
 
-        VBox detail = new VBox(12, backBtn, infoCard, detailTargetRow, verTitle, verFilterRow, verStatus, verGroupsBox);
+        VBox detail = new VBox(12, backBtn, infoCard, detailTargetRow,
+                verTitle, verFilterRow, verStatus, verGroupsBox);
         modDlScroll.setContent(detail);
         modDlScroll.setVvalue(0);
         animateIn(detail);
@@ -7700,6 +7796,7 @@ public final class App extends Application {
             }
             // 分组计算放后台线程：大 Mod（上百游戏版本 × 上千版本）的组合遍历放 FX 线程会卡死界面
             ModVerModel model = computeModVerGroups(versions);
+
             Platform.runLater(() -> {
                 showMcLoading(false, modDlPage);   // 数据已返回：先收动画，再铺内容
                 if (detail.getScene() == null) {   // 已退出详情页，过期响应作废
@@ -7724,6 +7821,8 @@ public final class App extends Application {
     private static final int GROUP_BATCH = 40;
     /** 分批追加序号：切换筛选/退出详情页后旧批次作废 */
     private long groupBatchSeq;
+    /** 前置资源概要缓存（key 前缀 mr: / cf:），避免多个分组重复请求同一依赖 */
+    private final Map<String, MinecraftService.ModSearchResult> modDepInfoCache = new ConcurrentHashMap<>();
 
     /**
      * 版本分组纯计算（后台线程执行）：单遍分桶 O(Σ游戏版本×加载器)，
@@ -7836,7 +7935,7 @@ public final class App extends Application {
         return base.equals(tag) || base.startsWith(tag + ".");
     }
 
-    /** 二级页分组卡片：点标题行折叠/展开下面的版本行 */
+    /** 二级页分组卡片：点标题行折叠/展开（前置资源 + 版本行） */
         private static final class ModVerGroup {
         final VBox box;
         private final VBox rows;
@@ -7870,29 +7969,140 @@ public final class App extends Application {
         head.setPadding(new Insets(10, 12, 10, 14));
         head.setCursor(Cursor.HAND);
 
-                VBox rows = new VBox(6);
+        VBox rows = new VBox(6);
         rows.setPadding(new Insets(2, 4, 6, 4));
-        VBox box = new VBox(head, rows);
+        // 组内前置资源：只显示该组各版本必装依赖（排除 Fabric API），有依赖时才出现
+        VBox depBox = new VBox(8);
+        depBox.setVisible(false);
+        depBox.setManaged(false);
+        depBox.setPadding(new Insets(4, 6, 0, 6));
+        loadGroupDeps(mod, items, depBox);
+        VBox body = new VBox(8, depBox, rows);
+        VBox box = new VBox(head, body);
         box.getStyleClass().add("mod-cell-card");
 
-        ModVerGroup group = new ModVerGroup(box, rows, arrow,
+        ModVerGroup group = new ModVerGroup(box, body, arrow,
                 () -> { for (MinecraftService.ModVersion v : items) rows.getChildren().add(modVerRow(mod, v, verStatus)); });
         group.setExpanded(false);   // 默认折叠（标题上显示数量），展开时才建行
         head.setOnMouseClicked(e -> {
-            group.setExpanded(!rows.isVisible());
+            group.setExpanded(!body.isVisible());
             scheduleGlassApply();   // 展开/收起改变卡片高度，重合成玻璃图
         });
         return group;
     }
 
-    /** 二级页版本行：文件名 + 加载器/下载数/日期 + 下载按钮 */
+    /** Modrinth 版 Fabric API 项目 id 与 CurseForge 版 mod id：不作为前置资源展示 */
+    private static final String FABRIC_API_MR_ID = "P7dR8mSH";
+    private static final String FABRIC_API_CF_ID = "306612";
+
+    /**
+     * 组内前置资源：取该组各版本必装依赖（排除 Fabric API）的并集，
+     * 异步解析名称/图标后填入 depBox；没有依赖时保持隐藏。
+     */
+    private void loadGroupDeps(MinecraftService.ModSearchResult mod,
+                               List<MinecraftService.ModVersion> items, VBox depBox) {
+        java.util.LinkedHashSet<String> ids = new java.util.LinkedHashSet<>();
+        for (MinecraftService.ModVersion v : items) {
+            if (v.requiredDeps() == null) continue;
+            for (String d : v.requiredDeps()) {
+                if (!FABRIC_API_MR_ID.equals(d) && !FABRIC_API_CF_ID.equals(d)) ids.add(d);
+            }
+        }
+        if (ids.isEmpty()) return;
+        boolean cfOnly = mod.projectId().isBlank() && !mod.cfProjectId().isBlank();
+        String prefix = cfOnly ? "cf:" : "mr:";
+
+        Label depTitle = new Label("前置资源");
+        depTitle.getStyleClass().add("mod-title");
+        Label rowsTitle = new Label("版本列表");
+        rowsTitle.getStyleClass().add("mod-title");
+
+        Runnable apply = () -> {
+            if (depBox.getScene() == null) return;   // 已退出详情页
+            List<HBox> cards = new ArrayList<>();
+            for (String d : ids) {
+                MinecraftService.ModSearchResult r = modDepInfoCache.get(prefix + d);
+                if (r != null) cards.add(modDepCard(r));
+            }
+            if (cards.isEmpty()) return;
+            depBox.getChildren().setAll(depTitle);
+            depBox.getChildren().addAll(cards);
+            depBox.getChildren().add(rowsTitle);
+            depBox.setVisible(true);
+            depBox.setManaged(true);
+            scheduleGlassApply();
+        };
+
+        List<String> missing = new ArrayList<>();
+        for (String d : ids) if (!modDepInfoCache.containsKey(prefix + d)) missing.add(d);
+        if (missing.isEmpty()) { apply.run(); return; }
+        (cfOnly ? mc.resolveCfProjects(missing) : mc.resolveModrinthProjects(missing))
+                .whenComplete((deps, err) -> {
+                    if (deps != null) {
+                        for (MinecraftService.ModSearchResult d : deps) {
+                            String key = cfOnly ? d.cfProjectId() : d.projectId();
+                            if (key != null && !key.isBlank()) modDepInfoCache.put(prefix + key, d);
+                        }
+                    }
+                    Platform.runLater(apply);
+                });
+    }
+
+    /** 前置 Mod 卡片：图标 + 名称 + 分类 + 简介 + 下载/更新时间，点击进入该前置 Mod 详情页 */
+    private HBox modDepCard(MinecraftService.ModSearchResult dep) {
+        ImageView icon = new ImageView();
+        icon.setFitWidth(44);
+        icon.setFitHeight(44);
+        icon.setPreserveRatio(true);
+        icon.setSmooth(true);
+        Rectangle clip = new Rectangle(44, 44);
+        clip.setArcWidth(14);
+        clip.setArcHeight(14);
+        icon.setClip(clip);
+        if (dep.iconUrl() != null && !dep.iconUrl().isBlank()) loadModIcon(dep.iconUrl(), icon);
+        StackPane iconWrap = new StackPane(icon);
+        iconWrap.setMinSize(44, 44);
+        iconWrap.setMaxSize(44, 44);
+        iconWrap.setStyle("-fx-background-color: rgba(45,212,191,0.10); -fx-background-radius: 10;");
+
+        Label nameLbl = new Label(dep.title());
+        nameLbl.getStyleClass().add("mod-title");
+        String cat = dep.categories() == null ? "" : String.join(" / ", dep.categories());
+        Label catLbl = new Label(cat);
+        catLbl.getStyleClass().addAll("muted", "small");
+        HBox nameRow = new HBox(8, nameLbl, catLbl);
+        nameRow.setAlignment(Pos.CENTER_LEFT);
+
+        Label sumLbl = new Label(dep.summary() == null ? "" : dep.summary().replaceAll("\\s+", " ").trim());
+        sumLbl.getStyleClass().addAll("muted", "small");
+        sumLbl.setMaxWidth(760);
+
+        Label metaLbl = new Label("下载 " + fmtCount(dep.downloads())
+                + " · " + fmtDate(dep.dateModified()) + " 更新 · "
+                + (dep.cfProjectId() == null || dep.cfProjectId().isBlank() ? "Modrinth" : "CurseForge"));
+        metaLbl.getStyleClass().addAll("muted", "small");
+
+        VBox mid = new VBox(2, nameRow, sumLbl, metaLbl);
+        HBox.setHgrow(mid, Priority.ALWAYS);
+        HBox card = new HBox(12, iconWrap, mid);
+        card.setAlignment(Pos.CENTER_LEFT);
+        card.setPadding(new Insets(10, 14, 10, 14));
+        card.getStyleClass().add("mod-cell-card");
+        card.setCursor(Cursor.HAND);
+        card.setOnMouseClicked(e -> onModOpenDetail(dep));
+        return card;
+    }
+
+    /** 二级页版本行：文件名 + 加载器/前置数/下载数/日期 + 下载按钮 */
     private HBox modVerRow(MinecraftService.ModSearchResult mod, MinecraftService.ModVersion v, Label verStatus) {
         String fn = v.fileName() == null ? "" : v.fileName();
         if (fn.toLowerCase(Locale.ROOT).endsWith(".jar")) fn = fn.substring(0, fn.length() - 4);
         Label nameLbl = new Label(fn.isBlank() ? v.versionNumber() : fn);
         nameLbl.getStyleClass().add("mod-title");
+        String depTxt = v.requiredDeps() == null || v.requiredDeps().isEmpty()
+                ? "" : " · " + v.requiredDeps().size() + " 项前置";
         Label subLbl = new Label(String.join("/", v.loaders())
-                + " · 版本 " + v.versionNumber()
+                + " · 版本 " + v.versionNumber() + depTxt
                 + " · 下载 " + fmtCount(v.downloads()) + " 次 · " + fmtDate(v.datePublished()) + " 更新");
         subLbl.getStyleClass().addAll("muted", "small");
         VBox mid = new VBox(3, nameLbl, subLbl);
@@ -8656,6 +8866,21 @@ public final class App extends Application {
         HBox.setHgrow(bgBtnBox, Priority.ALWAYS);
         HBox bgRow = new HBox(12, bgThumb, bgBtnBox);
         bgRow.setAlignment(Pos.CENTER_LEFT);
+        Label fitLb = new Label("自适应方式");
+        fitLb.getStyleClass().addAll("muted", "small");
+        bgFitBox = new ComboBox<>();
+        bgFitBox.getStyleClass().add("dark-box");
+        bgFitBox.getItems().setAll(BG_FIT_TEXTS);
+        bgFitBox.setMaxWidth(Double.MAX_VALUE);
+        bgFitBox.setValue(bgFitText(bgFitMode));
+        bgFitBox.valueProperty().addListener((o, a, b) -> {
+            if (b == null) return;
+            bgFitMode = bgFitKey(b);
+            applyCustomBg();   // 立即按新方式重铺背景
+            saveConfig();
+        });
+        HBox fitRow = new HBox(10, fitLb, bgFitBox);
+        HBox.setHgrow(bgFitBox, Priority.ALWAYS);
         Label dimLb = new Label("背景蒙版");
         dimLb.getStyleClass().addAll("muted", "small");
         Label dimValLb = new Label(Math.round(customBgDim * 100) + "%");
@@ -8691,7 +8916,7 @@ public final class App extends Application {
         });
         HBox dimRow = new HBox(10, dimLb, dimSlider, dimValLb);
         HBox.setHgrow(dimSlider, Priority.ALWAYS);
-        VBox bgCard = new VBox(10, bgTip, bgRow, dimRow);
+        VBox bgCard = new VBox(10, bgTip, bgRow, fitRow, dimRow);
         bgCard.getStyleClass().add("card");
         refreshBgPreview();
 
@@ -10582,7 +10807,6 @@ public final class App extends Application {
         stopBgMusic();
         if (smtc != null) { smtc.dispose(); smtc = null; }
         Thread t = new Thread(() -> {
-            try { directTunnel.removeMapping(); } catch (Exception ignored) { }
             try { stopTerracotta(); } catch (Exception ignored) { }
             try { frp.shutdown(); } catch (Exception ignored) { }
             try { pool.shutdownNow(); } catch (Exception ignored) { }
@@ -12472,23 +12696,6 @@ public final class App extends Application {
         VBox.setVgrow(sakuraCard, Priority.ALWAYS);
         sakuraDesc.prefWidthProperty().bind(sakuraCard.widthProperty().subtract(32));
 
-        /* ---- 直连联机卡片 ---- */
-        Label directName = new Label("直连联机");
-        directName.getStyleClass().add("h2");
-        Label directDesc = new Label("不借助任何外部程序：同一局域网直接连、IPv6 直连；"
-                + "路由器开启 UPnP 时还能自动映射端口，公网好友也能直连。");
-        directDesc.getStyleClass().addAll("muted", "small");
-        directDesc.setWrapText(true);
-        Button directBtn = new Button("打开直连联机 →");
-        directBtn.getStyleClass().add("accent-btn");
-        directBtn.setPrefWidth(170);
-        directBtn.setPrefHeight(38);
-        directBtn.setOnAction(e -> showPage(directPage, "联机 / 直连联机"));
-        VBox directCard = new VBox(12, directName, directDesc, directBtn);
-        directCard.getStyleClass().add("card");
-        VBox.setVgrow(directCard, Priority.ALWAYS);
-        directDesc.prefWidthProperty().bind(directCard.widthProperty().subtract(32));
-
         /* ---- 陶瓦联机卡片 ---- */
         Label terraName = new Label("陶瓦联机（Terracotta）");
         terraName.getStyleClass().add("h2");
@@ -12523,16 +12730,13 @@ public final class App extends Application {
         VBox.setVgrow(voxCard, Priority.ALWAYS);
         voxDesc.prefWidthProperty().bind(voxCard.widthProperty().subtract(32));
 
-        // 2×2 网格：两行各两张卡片
-        HBox row1 = new HBox(14, sakuraCard, directCard);
-        HBox row2 = new HBox(14, terraCard, voxCard);
+        // 三张卡片并排
+        HBox row1 = new HBox(14, sakuraCard, terraCard, voxCard);
         HBox.setHgrow(sakuraCard, Priority.ALWAYS);
-        HBox.setHgrow(directCard, Priority.ALWAYS);
         HBox.setHgrow(terraCard, Priority.ALWAYS);
         HBox.setHgrow(voxCard, Priority.ALWAYS);
         VBox.setVgrow(row1, Priority.ALWAYS);
-        VBox.setVgrow(row2, Priority.ALWAYS);
-        VBox cards = new VBox(14, row1, row2);
+        VBox cards = new VBox(14, row1);
         VBox.setVgrow(cards, Priority.ALWAYS);
 
         /* ---- 我的服务器（Server List Ping：Motd / 在线人数 / 延迟） ---- */
@@ -12943,159 +13147,6 @@ public final class App extends Application {
             Files.deleteIfExists(script);
             Files.deleteIfExists(result);
         }
-    }
-
-    /* ==================== 联机（直连）页 ==================== */
-
-        private VBox buildDirect() {
-        HBox head = frpSubHead("直连联机", "UPnP 自动映射 / IPv6 / 局域网直连，全程不下载任何外部程序");
-
-        /* ---- 地址检测 ---- */
-        Label detectTip = new Label("地址检测");
-        detectTip.getStyleClass().add("muted");
-        directStatusLb = new Label("检测中…");
-        directStatusLb.getStyleClass().addAll("muted", "small");
-        directStatusLb.setWrapText(true);
-        Button detectBtn = new Button("重新检测");
-        detectBtn.getStyleClass().add("ghost-btn");
-        detectBtn.setOnAction(e -> onDirectDetect());
-        HBox detectRow = new HBox(10, detectBtn);
-        VBox detectCard = new VBox(10, detectTip, directStatusLb, detectRow);
-        detectCard.getStyleClass().add("card");
-        directStatusLb.prefWidthProperty().bind(detectCard.widthProperty().subtract(32));
-
-        /* ---- UPnP 映射 ---- */
-        Label mapTip = new Label("UPnP 自动映射（路由器开启 UPnP 时可用，公网好友直连）");
-        mapTip.getStyleClass().add("muted");
-        directPortField = new TextField("25565");
-        directPortField.getStyleClass().add("dark-box");
-        directPortField.setPrefWidth(110);
-        directPortField.textProperty().addListener((o, a, b) -> updateDirectAddr());
-        directMapBtn = new Button("开启映射");
-        directMapBtn.getStyleClass().add("accent-btn");
-        directMapBtn.setOnAction(e -> onDirectMapToggle());
-        directMapStatusLb = new Label("未开启映射");
-        directMapStatusLb.getStyleClass().addAll("muted", "small");
-        directMapStatusLb.setWrapText(true);
-        HBox mapRow = new HBox(10, directPortField, directMapBtn);
-        mapRow.setAlignment(Pos.CENTER_LEFT);
-        VBox mapCard = new VBox(10, mapTip, mapRow, directMapStatusLb);
-        mapCard.getStyleClass().add("card");
-        directMapStatusLb.prefWidthProperty().bind(mapCard.widthProperty().subtract(32));
-
-        /* ---- 好友直连地址 ---- */
-        Label addrTip = new Label("好友直连地址（复制发给朋友，让对方多人游戏 → 直接连接）");
-        addrTip.getStyleClass().add("muted");
-        directAddrField = new TextField();
-        directAddrField.getStyleClass().add("dark-box");
-        directAddrField.setEditable(false);
-        HBox.setHgrow(directAddrField, Priority.ALWAYS);
-        Button copyBtn = new Button("复制");
-        copyBtn.getStyleClass().add("ghost-btn");
-        copyBtn.setOnAction(e -> {
-            javafx.scene.input.ClipboardContent cc = new javafx.scene.input.ClipboardContent();
-            cc.putString(directAddrField.getText());
-            javafx.scene.input.Clipboard.getSystemClipboard().setContent(cc);
-            showToast("地址已复制", false);
-        });
-        HBox addrRow = new HBox(10, directAddrField, copyBtn);
-        addrRow.setAlignment(Pos.CENTER_LEFT);
-        VBox addrCard = new VBox(10, addrTip, addrRow);
-        addrCard.getStyleClass().add("card");
-
-        /* ---- 使用说明 ---- */
-                VBox helpCard = helpCard("1. 主机进入单人世界 →「对局域网开放」（或运行服务端），端口填到上面（默认 25565）；\n"
-                + "2. 同一 WiFi/路由器下的朋友：直接用「局域网地址」加入；\n"
-                + "3. 有 IPv6 的朋友（国内宽带基本都有）：用「IPv6 地址」加入，不需要任何设置；\n"
-                + "4. 路由器开了 UPnP：点「开启映射」成功后，公网好友用「公网地址」加入。\n"
-                + "注意：Windows 防火墙弹窗时请选择「允许」，否则好友连不进来。");
-
-        VBox panel = new VBox(14, head, detectCard, mapCard, addrCard, helpCard);
-        panel.getStyleClass().add("panel");
-        VBox.setVgrow(panel, Priority.ALWAYS);
-        Platform.runLater(this::onDirectDetect);
-        return panel;
-    }
-
-    /** 检测本机地址与 UPnP 网关（后台线程） */
-    private void onDirectDetect() {
-        if (directStatusLb == null) return;
-        directStatusLb.setText("检测中…");
-        pool.submit(() -> {
-            String lan = LanTunnel.localIpv4();
-            String v6 = LanTunnel.localIpv6();
-            boolean igd = directTunnel.discover();
-            String ext = igd ? directTunnel.getExternalIp() : "";
-            Platform.runLater(() -> {
-                directStatusLb.setText("局域网 IPv4：" + (lan.isEmpty() ? "未检测到" : lan) + "\n"
-                        + "公网 IPv6：" + (v6.isEmpty() ? "未检测到（可尝试樱花联机）" : v6) + "\n"
-                        + "UPnP 网关：" + (igd ? ("已发现" + (ext.isEmpty() ? "" : "，公网 IP：" + ext))
-                                : "未发现（路由器可能未开启 UPnP）"));
-                updateDirectAddr();
-            });
-        });
-    }
-
-    /** 开关 UPnP 映射 */
-    private void onDirectMapToggle() {
-        if (directMapped) {
-            directTunnel.removeMapping();
-            directMapped = false;
-            directMapBtn.setText("开启映射");
-            directMapStatusLb.setText("映射已关闭");
-            updateDirectAddr();
-            return;
-        }
-        int port;
-        try {
-            port = Integer.parseInt(directPortField.getText().trim());
-            if (port < 1 || port > 65535) throw new NumberFormatException();
-        } catch (NumberFormatException ex) {
-            alert("端口无效", "请填 1-65535 之间的游戏端口（默认 25565）。");
-            return;
-        }
-        directMapBtn.setDisable(true);
-        directMapStatusLb.setText("正在映射…");
-        final int p = port;
-        pool.submit(() -> {
-            try {
-                if (!directTunnel.ready()) directTunnel.discover();
-                String ip = directTunnel.addMapping(p);
-                Platform.runLater(() -> {
-                    directMapped = true;
-                    directMapBtn.setText("停止映射");
-                    directMapStatusLb.setText("映射成功：公网 " + ip + ":" + p + "（TCP）");
-                    updateDirectAddr();
-                });
-            } catch (Exception ex) {
-                Platform.runLater(() -> {
-                    directMapStatusLb.setText("映射失败：" + ex.getMessage());
-                    showToast("UPnP 映射失败：" + ex.getMessage(), true);
-                });
-            } finally {
-                Platform.runLater(() -> directMapBtn.setDisable(false));
-            }
-        });
-    }
-
-    /** 按当前状态生成好友直连地址：公网映射 > IPv6 > 局域网 */
-    private void updateDirectAddr() {
-        if (directAddrField == null) return;
-        String port = directPortField.getText() == null ? "25565" : directPortField.getText().trim();
-        if (port.isEmpty()) port = "25565";
-        String ext = directTunnel.externalIp();
-        String addr;
-        if (directMapped && !ext.isEmpty()) {
-            addr = ext + ":" + port;
-        } else {
-            String v6 = LanTunnel.localIpv6();
-            if (!v6.isEmpty()) addr = "[" + v6 + "]:" + port;
-            else {
-                String lan = LanTunnel.localIpv4();
-                addr = (lan.isEmpty() ? "127.0.0.1" : lan) + ":" + port;
-            }
-        }
-        directAddrField.setText(addr);
     }
 
     /* ==================== 联机（陶瓦 Terracotta）页 ==================== */
@@ -13674,6 +13725,7 @@ public final class App extends Application {
         public String customSkinFile = "";       // 自定义皮肤 PNG 路径（导入后位于 YHCL/skins/）
         public String customBgFile = "";         // 自定义背景图路径（位于 YHCL/bg/）
         public double customBgDim = 0.35;        // 背景暗色蒙版不透明度 0~0.8
+        public String customBgFit = "smart";     // 背景图自适应方式（smart/center/fit/stretch/tile/四角）
         public String musicFile = "";            // 背景音乐单曲路径（导入后位于 YHCL/music/）
         public String musicDir = "";             // 音乐文件夹（优先于单曲，扫描建播放列表）
         public double musicVolume = 0.5;         // 背景音乐音量 0~1
@@ -13824,7 +13876,7 @@ public final class App extends Application {
     private void onFavOpenDetail(String kind, MinecraftService.ModSearchResult r) {
         if ("mod".equals(kind)) {
             switchDownloadHubTab("mods");
-            Platform.runLater(() -> onModOpenDetail(r));
+            Platform.runLater(() -> onModOpenDetail(r, true));
         } else {
             switchDownloadHubPack(kind);
             Platform.runLater(() -> onPackOpenDetail(packFor(kind), r));
@@ -14013,6 +14065,8 @@ public final class App extends Application {
                 customSkinFile = c.customSkinFile == null ? "" : c.customSkinFile;
                 customBgFile = c.customBgFile == null ? "" : c.customBgFile;
                 customBgDim = c.customBgDim >= 0 && c.customBgDim <= 0.8 ? c.customBgDim : 0.35;
+                bgFitMode = bgFitKey(bgFitText(c.customBgFit == null ? "smart" : c.customBgFit));
+                if (bgFitBox != null) bgFitBox.setValue(bgFitText(bgFitMode));
                 musicFile = c.musicFile == null ? "" : c.musicFile;
                 musicDir = c.musicDir == null ? "" : c.musicDir;
                 musicVolume = c.musicVolume >= 0 && c.musicVolume <= 1 ? c.musicVolume : 0.5;
@@ -14133,6 +14187,7 @@ public final class App extends Application {
             c.customSkinFile = customSkinFile;
             c.customBgFile = customBgFile;
             c.customBgDim = customBgDim;
+            c.customBgFit = bgFitMode;
             c.musicFile = musicFile;
             c.musicDir = musicDir;
             c.musicVolume = musicVolume;

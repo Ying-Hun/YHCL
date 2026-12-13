@@ -10,7 +10,7 @@ import java.time.format.DateTimeFormatter;
 
 public final class Launcher {
     /** 启动器版本号（全项目唯一来源，改版本只改这里，并与 pom.xml 的 <version> 保持一致） */
-    public static final String VERSION = "0.1.12beta";
+    public static final String VERSION = "0.1.13beta";
 
     private static final DateTimeFormatter DIAG_TIME = DateTimeFormatter.ofPattern("HH:mm:ss.SSS");
     private static PrintStream diagStream;
@@ -49,8 +49,13 @@ public final class Launcher {
             diagStream = null;
         }
         Thread.setDefaultUncaughtExceptionHandler((t, ex) -> {
-            diag("UNCAUGHT in " + t.getName() + ": " + ex);
-            for (StackTraceElement el : ex.getStackTrace()) diag("    at " + el);
+            // 连锁打印 cause：JavaFX 会把 Application.start 的异常包一层，只看外层没有线索
+            Throwable c = ex;
+            while (c != null) {
+                diag("UNCAUGHT in " + t.getName() + ": " + c);
+                for (StackTraceElement el : c.getStackTrace()) diag("    at " + el);
+                c = c.getCause();
+            }
         });
         diag("==== launcher start ====");
     }
