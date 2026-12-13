@@ -74,6 +74,7 @@ import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -3506,9 +3507,111 @@ public final class App extends Application {
         }
     }
 
+    /** 设置页「删除缓存」：清理日志与扫描缓存（不动 cache 目录 / 存档 / Mod / 设置） */
+    private void onClearCache(Button btn) {
+        if (!confirmWarning("即将删除启动器日志与扫描缓存：\n"
+                + "· yhcl.log（运行日志）\n"
+                + "· java.cache / mcmod-cache.tsv（扫描缓存）\n\n"
+                + "不会删除 cache 目录、存档、Mod、整合包和设置。"
+                + "删除后首次启动会重新扫描 Java。\n是否继续？"))
+            return;
+        btn.setDisable(true);
+        pool.submit(() -> {
+            long freed = 0;
+            List<String> failed = new ArrayList<>();
+            Path appDir = Launcher.appDir();
+
+            // 日志：Windows 下当前进程可能仍持有句柄，删不掉就退化为清空
+            Path logFile = appDir.resolve("yhcl.log");
+            try {
+                if (Files.exists(logFile)) {
+                    long size = Files.size(logFile);
+                    try {
+                        Files.deleteIfExists(logFile);
+                    } catch (IOException busy) {
+                        Files.write(logFile, new byte[0]);
+                    }
+                    freed += size;
+                }
+            } catch (IOException ignored) { }
+
+            for (Path p : List.of(appDir.resolve("java.cache"), appDir.resolve("mcmod-cache.tsv"))) {
+                try {
+                    if (Files.isRegularFile(p)) {
+                        long size = Files.size(p);
+                        Files.deleteIfExists(p);
+                        freed += size;
+                    }
+                } catch (IOException ex) {
+                    failed.add(p.getFileName().toString());
+                }
+            }
+            JavaLocator.clearCache();   // 内存里的扫描结果也清掉，下次重新扫描
+            long freedFinal = freed;
+            Platform.runLater(() -> {
+                btn.setDisable(false);
+                if (failed.isEmpty()) showToast("缓存已删除，释放 " + fmtSize(freedFinal), false);
+                else showToast("部分缓存无法删除（可能被占用）：" + String.join("、", failed), true);
+            });
+        });
+    }
+
+    /** 反馈用的诊断信息：版本 / 系统 / Java / 游戏目录 / 最近日志 */
+    private String diagnosticsText() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("启动器版本：").append(Launcher.VERSION).append('\n');
+        sb.append("系统：").append(System.getProperty("os.name")).append(' ')
+                .append(System.getProperty("os.version")).append(' ')
+                .append(System.getProperty("os.arch")).append('\n');
+        sb.append("Java：").append(System.getProperty("java.version")).append(' ')
+                .append(System.getProperty("java.vendor")).append('\n');
+        sb.append("游戏目录：").append(mc.gameDir).append('\n');
+        Path log = Launcher.appDir().resolve("yhcl.log");
+        if (Files.isRegularFile(log)) {
+            try {
+                List<String> lines = Files.readAllLines(log, StandardCharsets.UTF_8);
+                int from = Math.max(0, lines.size() - 30);
+                String tail = String.join("\n", lines.subList(from, lines.size()));
+                if (tail.length() > 1200) tail = tail.substring(tail.length() - 1200);
+                sb.append("\n最近日志：\n```\n").append(tail).append("\n```");
+            } catch (IOException ignored) { }
+        }
+        return sb.toString();
+    }
+
+    private void copyDiagnostics(Button btn) {
+        ClipboardContent cc = new ClipboardContent();
+        cc.putString(diagnosticsText());
+        Clipboard.getSystemClipboard().setContent(cc);
+        showToast("诊断信息已复制，粘贴到反馈里即可", false);
+    }
+
+    /** 打开 GitHub / Gitee 新建 issue 页面，预填标题、问题描述模板和诊断信息 */
+    private void openIssueFeedback(boolean github) {
+        String title = "Bug 反馈：";
+        String body = "### 问题描述\n（请在这里描述问题、复现步骤和期望结果）\n\n### 诊断信息\n"
+                + diagnosticsText();
+        try {
+            String url;
+            if (github) {
+                url = "https://github.com/Ying-Hun/YHCL/issues/new?title=" + enc(title)
+                        + "&body=" + enc(body);
+            } else {
+                url = "https://gitee.com/Ying_Hun/YHCL/issues/new?issue[title]=" + enc(title)
+                        + "&issue[description]=" + enc(body);
+            }
+            Desktop.getDesktop().browse(new URI(url));
+        } catch (Exception ex) {
+            showToast("打开发布页面失败：" + ex.getMessage(), true);
+        }
+    }
+
+    private static String enc(String s) {
+        return URLEncoder.encode(s, StandardCharsets.UTF_8).replace("+", "%20");
+    }
+
     /** 导入整合包：文件选择器 → 复用拖入整合包的安装管线 */
-    private void onImportModpack(javafx.scene.Node owner) {
-        FileChooser fc = new FileChooser();
+    private void onImportModpack(javafx.scene.Node owner) {        FileChooser fc = new FileChooser();
         fc.setTitle("选择整合包（.mrpack / .zip，支持 Modrinth / CurseForge / MCBBS / HMCL / MultiMC / PCL 懒人包）");
         fc.getExtensionFilters().add(new FileChooser.ExtensionFilter("整合包", "*.mrpack", "*.zip"));
         File f = fc.showOpenDialog(owner.getScene() != null ? owner.getScene().getWindow() : null);
@@ -9231,7 +9334,41 @@ public final class App extends Application {
         VBox bakCard = new VBox(10, bakTip, bakDesc, bakBtns);
         bakCard.getStyleClass().add("card");
 
-        VBox panel = new VBox(16, title, dirCard, memCard, javaCard, dlCard, winCard, skinCard, bgCard, musicCard, advCard, aboutCard, bakCard);
+        /* ---- 缓存清理（日志 / Java 扫描缓存 / 下载缓存） ---- */
+        Label cacheTip = new Label("缓存清理");
+        cacheTip.getStyleClass().add("muted");
+        Label cacheDesc = new Label("删除启动器日志（yhcl.log）、Java 扫描缓存、Mod 信息缓存。"
+                + "不会删除 cache 目录（图标 / 皮肤 / 音乐 / 游戏 Java 运行时）、存档、Mod、整合包和设置。");
+        cacheDesc.getStyleClass().addAll("muted", "small");
+        cacheDesc.setWrapText(true);
+        Button clearCacheBtn = new Button("删除缓存");
+        clearCacheBtn.getStyleClass().add("ghost-btn");
+        clearCacheBtn.setOnAction(e -> onClearCache(clearCacheBtn));
+        VBox cacheCard = new VBox(10, cacheTip, cacheDesc, clearCacheBtn);
+        cacheCard.getStyleClass().add("card");
+
+        /* ---- 问题反馈（GitHub / Gitee Issues，自动附带诊断信息） ---- */
+        Label fbTip = new Label("问题反馈");
+        fbTip.getStyleClass().add("muted");
+        Label fbDesc = new Label("遇到 Bug 可以一键提交：会自动带上启动器版本、系统、Java 和最近的日志，"
+                + "打开页面后补充问题描述即可。也可以先「复制诊断信息」再自行发到群里。");
+        fbDesc.getStyleClass().addAll("muted", "small");
+        fbDesc.setWrapText(true);
+        Button fbGhBtn = new Button("在 GitHub 反馈");
+        fbGhBtn.getStyleClass().add("ghost-btn");
+        fbGhBtn.setOnAction(e -> openIssueFeedback(true));
+        Button fbGiteeBtn = new Button("在 Gitee 反馈");
+        fbGiteeBtn.getStyleClass().add("ghost-btn");
+        fbGiteeBtn.setOnAction(e -> openIssueFeedback(false));
+        Button fbCopyBtn = new Button("复制诊断信息");
+        fbCopyBtn.getStyleClass().add("ghost-btn");
+        fbCopyBtn.setOnAction(e -> copyDiagnostics(fbCopyBtn));
+        HBox fbBtns = new HBox(10, fbGhBtn, fbGiteeBtn, fbCopyBtn);
+        fbBtns.setAlignment(Pos.CENTER_LEFT);
+        VBox fbCard = new VBox(10, fbTip, fbDesc, fbBtns);
+        fbCard.getStyleClass().add("card");
+
+        VBox panel = new VBox(16, title, dirCard, memCard, javaCard, dlCard, winCard, skinCard, bgCard, musicCard, advCard, aboutCard, bakCard, cacheCard, fbCard);
         panel.getStyleClass().add("panel");
 
                 ScrollPane scroll = new ScrollPane(panel);
@@ -9265,7 +9402,11 @@ public final class App extends Application {
                 settingHit("关于与更新", "设置 · 检查更新 / 更新日志 / 当前版本", aboutCard,
                         "关于 更新 检查更新 更新日志 版本 about"),
                 settingHit("设置备份", "设置 · 导出 / 导入全部设置", bakCard,
-                        "备份 导出 导入 config 迁移 恢复设置")));
+                        "备份 导出 导入 config 迁移 恢复设置"),
+                settingHit("缓存清理", "设置 · 删除日志与扫描缓存", cacheCard,
+                        "缓存 清理 删除 日志 log yhcl.log java.cache 扫描缓存"),
+                settingHit("问题反馈", "设置 · 提交 Bug / 附带诊断信息", fbCard,
+                        "反馈 问题 bug 提交 issue github gitee 报告 日志 诊断")));
 
         VBox page = new VBox(scroll);
         VBox.setVgrow(scroll, Priority.ALWAYS);
