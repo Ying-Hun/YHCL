@@ -116,7 +116,165 @@ public final class App extends Application {
     private String uiLang = "zh";
     /** translateTree 漏翻诊断预算：每次全树翻译前重置，miss 的中文文本写 yhcl.log（限流防刷屏） */
     private int i18nDiagLeft;
-    private static final Path CONFIG = Launcher.appDir().resolve("config.json");
+    /**
+     * 配置存放在「与 exe 同目录的 YHCL 文件夹」里（appDir()\config.json），不同文件夹互不影响；
+     * 同时在 %APPDATA%\YHCL\profiles\<目录指纹>\ 镜像一份备份（含背景图）：
+     * 整个 exe 文件夹被删掉重建（同一路径）时自动恢复设置，避免「更新后设置全丢」；
+     * 换到新文件夹 = 新指纹、没有备份，按首次运行用默认配置（不复制其他位置的设置）。
+     */
+    private static final Path CONFIG = initConfig();
+
+    private static Path initConfig() {
+        Path local = Launcher.appDir().resolve("config.json");
+        try {
+            Path bdir = backupDir();
+            if (bdir == null) return local;
+            Path bak = bdir.resolve("config.json");
+            if (Files.notExists(local) && Files.exists(bak)) {
+                Files.copy(bak, local);   // 同目录重建：用上次的备份恢复
+            }
+        } catch (Exception ignored) { }
+        return local;
+    }
+
+    /** 当前 exe 目录对应的备份目录（%APPDATA% 不可用时返回 null） */
+    private static Path backupDir() {
+        try {
+            String appdata = System.getenv("APPDATA");
+            if (appdata == null || appdata.isBlank()) return null;
+            Path exeDir = Launcher.appDir().getParent();
+            return Path.of(appdata, "YHCL", "profiles",
+                    profileKey(exeDir == null ? Launcher.appDir() : exeDir));
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    /** exe 目录 → 稳定短指纹（路径不变指纹不变；换目录就是另一份配置） */
+    private static String profileKey(Path dir) {
+        try {
+            byte[] d = MessageDigest.getInstance("SHA-256")
+                    .digest(dir.toString().toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < 6; i++) sb.append(String.format("%02x", d[i]));
+            return sb.toString();
+        } catch (Exception ex) {
+            return "default";
+        }
+    }
+
+    /** 配置镜像到用户目录（原子写）：文件夹被删掉重建后靠它恢复 */
+    private void mirrorConfigToBackup() {
+        Path bdir = backupDir();
+        if (bdir == null) return;
+        try {
+            Files.createDirectories(bdir);
+            Path bak = bdir.resolve("config.json");
+            Path tmp = bdir.resolve("config.json.tmp");
+            Files.copy(CONFIG, tmp, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            Files.move(tmp, bak, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } catch (Exception ex) {
+            log("备份配置失败：" + ex.getMessage());
+        }
+    }
+
+    /** 背景图备份到用户目录（配置里记的是原路径，文件夹被删后靠这份恢复） */
+    private void backupBgFile(Path src) {
+        Path bdir = backupDir();
+        if (bdir == null || src == null) return;
+        try {
+            Path bgDir = bdir.resolve("bg");
+            Files.createDirectories(bgDir);
+            Files.copy(src, bgDir.resolve(src.getFileName()),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } catch (Exception ex) {
+            log("备份背景图失败：" + ex.getMessage());
+        }
+    }
+
+    /** 配置里的背景图丢了（换机/删目录重建）时，从备份目录补回 bg\ 并使用 */
+    private void restoreBackupBg() {
+        if (customBgFile == null || customBgFile.isBlank()) return;
+        try {
+            if (Files.exists(Path.of(customBgFile))) return;
+            Path bdir = backupDir();
+            if (bdir == null) return;
+            Path bak = bdir.resolve("bg").resolve(Path.of(customBgFile).getFileName());
+            if (!Files.exists(bak)) return;
+            Path dir = Launcher.appDir().resolve("bg");
+            Files.createDirectories(dir);
+            Path dest = dir.resolve(bak.getFileName());
+            Files.copy(bak, dest, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            customBgFile = dest.toString();
+            log("已从备份恢复背景图：" + dest);
+        } catch (Exception ex) {
+            log("恢复背景图失败：" + ex.getMessage());
+        }
+    }
+
+    /**
+     * 账号登录态跨目录共享：同一台电脑上任意位置的 YHCL 登录一次后，
+     * 其他目录的启动器启动时也会自动登录（其余设置仍然各自隔离）。
+     */
+    private static final Path SHARED_ACCOUNT = sharedAccountPath();
+
+    private static Path sharedAccountPath() {
+        try {
+            String appdata = System.getenv("APPDATA");
+            if (appdata != null && !appdata.isBlank()) return Path.of(appdata, "YHCL", "account.json");
+        } catch (Exception ignored) { }
+        return Launcher.appDir().resolve("account-share.json");
+    }
+
+    /** 读取共享登录态：存在且带 token 时覆盖本目录配置里的账号字段 */
+    private void loadSharedAccount() {
+        try {
+            if (Files.notExists(SHARED_ACCOUNT)) return;
+            com.fasterxml.jackson.databind.JsonNode n = mapper.readTree(SHARED_ACCOUNT.toFile());
+            String t = n.path("accountToken").asText("");
+            if (t.isBlank()) return;
+            accountName = n.path("accountName").asText("");
+            accountUuid = n.path("accountUuid").asText("");
+            accountToken = t;
+            accountRefresh = n.path("accountRefresh").asText("");
+            accountType = n.path("accountType").asText("microsoft");
+            authApi = n.path("authApi").asText("");
+            authClientToken = n.path("authClientToken").asText("");
+            log("已从共享登录态恢复账号：" + accountName);
+        } catch (Exception ex) {
+            log("读取共享登录态失败：" + ex.getMessage());
+        }
+    }
+
+    /** 写入共享登录态（未登录时什么也不做：启动早期的保存不能把已共享的登录态删掉） */
+    private void saveSharedAccount() {
+        try {
+            if (accountToken == null || accountToken.isBlank()) return;
+            com.fasterxml.jackson.databind.node.ObjectNode n = mapper.createObjectNode();
+            n.put("accountName", accountName);
+            n.put("accountUuid", accountUuid);
+            n.put("accountToken", accountToken);
+            n.put("accountRefresh", accountRefresh);
+            n.put("accountType", accountType);
+            n.put("authApi", authApi);
+            n.put("authClientToken", authClientToken);
+            if (SHARED_ACCOUNT.getParent() != null) Files.createDirectories(SHARED_ACCOUNT.getParent());
+            Path tmp = SHARED_ACCOUNT.resolveSibling("account.json.tmp");
+            mapper.writerWithDefaultPrettyPrinter().writeValue(tmp.toFile(), n);
+            Files.move(tmp, SHARED_ACCOUNT, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } catch (Exception ex) {
+            log("保存共享登录态失败：" + ex.getMessage());
+        }
+    }
+
+    /** 删除共享登录态（退出登录时调用） */
+    private void clearSharedAccount() {
+        try {
+            Files.deleteIfExists(SHARED_ACCOUNT);
+        } catch (Exception ex) {
+            log("清除共享登录态失败：" + ex.getMessage());
+        }
+    }
     private static final String DARKSLATE_CSS = "/darkslate.css";
     private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm:ss");
 
@@ -130,7 +288,11 @@ public final class App extends Application {
     private String authClientToken = "";      // 第三方登录 clientToken
     private final AtomicBoolean loginCancelled = new AtomicBoolean(false);
     private Stage loginStage;
-    private boolean loading = false;
+    /**
+     * 是否正在加载配置。初始为 true：启动阶段构建设置页时控件 setValue 会触发 onChange → saveConfig，
+     * 若此时允许保存，默认值会先写进 config，loadConfig 随后读到的就是默认值（表现为「每次重启设置全丢」）。
+     */
+    private boolean loading = true;
 
     /* ---- UI 控件 ---- */
     private TextArea logArea;
@@ -158,6 +320,8 @@ public final class App extends Application {
     private CheckBox autoJavaBox;
     /** 设置页滚动容器（全局搜索定位设置项时滚动用） */
     private ScrollPane settingsScroll;
+    /** 设置卡片 → 所属分类按钮（全局搜索定位时先切到对应分类再滚动） */
+    private final Map<Node, ToggleButton> settingCatOf = new HashMap<>();
 
     /* ---- 设置页「下载」区块（PCL2 风格：下载源 / 线程数 / 速度限制 / 目标文件夹 / SSL） ---- */
     private ComboBox<String> fileSrcBox, metaSrcBox;
@@ -565,6 +729,11 @@ public final class App extends Application {
     private StackPane downloadBall;
     private Arc ballRing;
     private SVGPath ballIcon;
+    /** 悬浮球是否处于「启动游戏」的下载阶段：图标显示电源键，点击即取消启动 */
+    private boolean ballForLaunch;
+    /** 本次启动是否被用户从悬浮球取消（取消时只弹提示条，不弹「启动失败」窗口） */
+    private boolean launchCancelled;
+    private Tooltip ballTip;
     private VBox downloadPage;
     private ProgressBar dlProg;
     private Label dlPhase, dlStats, dlSpeed, dlFail, dlNote;
@@ -582,6 +751,8 @@ public final class App extends Application {
     private double dlSmoothBps;
 
     private static final String ICON_DOWNLOAD = "M12 2 V14 M7 9 L12 14 L17 9 M4 19 H20";
+    /** 电源键图标（24x24 网格）：启动游戏的下载阶段显示，点击取消启动 */
+    private static final String ICON_POWER = "M12 3 L12 12 M18.36 6.64 A9 9 0 1 1 5.64 6.64";
     private static final String ICON_DONE = "M5 13 L10 18 L19 6";
     private static final String ICON_FAIL = "M7 7 L17 17 M17 7 L7 17";
 
@@ -1102,14 +1273,9 @@ public final class App extends Application {
             dragDY = stage.getY() - e.getScreenY();
         });
         bar.setOnMouseDragged(e -> {
-            // 限制在屏幕可视区内（排除任务栏）：窗口不能被拖出屏幕
-            javafx.geometry.Rectangle2D vb = visualBoundsOf(stage);
-            double nx = e.getScreenX() + dragDX;
-            double ny = e.getScreenY() + dragDY;
-            nx = Math.max(vb.getMinX(), Math.min(nx, vb.getMaxX() - stage.getWidth()));
-            ny = Math.max(vb.getMinY(), Math.min(ny, vb.getMaxY() - stage.getHeight()));
-            stage.setX(nx);
-            stage.setY(ny);
+            // 可自由拖出屏幕范围（不再限制在可视区内）
+            stage.setX(e.getScreenX() + dragDX);
+            stage.setY(e.getScreenY() + dragDY);
         });
         refreshTitleText();   // 按已保存的标题栏模式初始化（无/默认/文本/图片）
         return bar;
@@ -1175,21 +1341,14 @@ public final class App extends Application {
             int d = dir[0];
             double minW = stage.getMinWidth(), minH = stage.getMinHeight();
             // 右/下边界在拉伸时保持不动，只改尺寸；左/上拉伸的位置由「固定边 - 新尺寸」反推。
-            // 这样尺寸被最小尺寸或屏幕边界卡住时，窗口不会再整体平移（否则表现为「拖左边却在移动窗口」）
+            // 这样尺寸被最小尺寸卡住时，窗口不会再整体平移（否则表现为「拖左边却在移动窗口」）
             double right = start[0] + start[2], bottom = start[1] + start[3];
-            javafx.geometry.Rectangle2D vb = visualBoundsOf(stage);
 
             double nw = start[2], nh = start[3];
             if ((d & 2) != 0) nw = start[2] + dx;          // 右边
             if ((d & 8) != 0) nh = start[3] + dy;          // 下边
             if ((d & 1) != 0) nw = start[2] - dx;          // 左边
             if ((d & 4) != 0) nh = start[3] - dy;          // 上边
-
-            // 不能越过屏幕可视区：左/上最多拉到屏幕边界，右/下最多到任务栏前
-            if ((d & 1) != 0) nw = Math.min(nw, right - vb.getMinX());
-            if ((d & 4) != 0) nh = Math.min(nh, bottom - vb.getMinY());
-            if ((d & 2) != 0) nw = Math.min(nw, vb.getMaxX() - start[0]);
-            if ((d & 8) != 0) nh = Math.min(nh, vb.getMaxY() - start[1]);
 
             nw = Math.max(minW, nw);
             nh = Math.max(minH, nh);
@@ -1484,6 +1643,7 @@ public final class App extends Application {
             customBgFile = dest.toString();
             applyCustomBg();
             saveConfig();
+            backupBgFile(dest);   // 另存一份到用户目录，整个文件夹被删后也能恢复背景
             log("自定义背景图已设置：" + dest);
         } catch (Exception ex) {
             alert("设置背景图失败", ex.getMessage());
@@ -2219,8 +2379,15 @@ public final class App extends Application {
             bgLayer.setStyle(null);
             bgLayer.setBackground(null);
             if (customBgFile != null && !customBgFile.isBlank()) {
-                customBgFile = "";
-                if (bgNote != null) bgNote.setText("背景图无法加载，已恢复默认");
+                boolean exists = false;
+                try { exists = Files.exists(Path.of(customBgFile)); } catch (Exception ignored) { }
+                log("背景图加载失败（已暂时回退默认）：" + customBgFile
+                        + "，文件存在=" + exists
+                        + (probe != null && probe.isError() ? "，解码失败=" + probe.getException() : ""));
+                Launcher.diag("BG FAILED: " + customBgFile + " exists=" + exists
+                        + (probe != null && probe.isError() ? " decodeErr=" + probe.getException() : ""));
+                // 注意：不清空 customBgFile —— 一次加载失败（文件被占用/临时损坏）不能顺带把设置写没
+                if (bgNote != null) bgNote.setText("背景图无法加载，已暂时恢复默认");
             }
         }
         bgLayer.setVisible(ok);
@@ -3543,7 +3710,18 @@ public final class App extends Application {
 
     /** 内置更新日志（新版本在顶部追加；与 Launcher.VERSION 对齐） */
     private static final String CHANGELOG = """
-            v0.1.16beta（当前）
+            v0.1.17beta（当前）
+            · 修复：重启启动器后背景图 / 标题栏 / 高性能显卡 / 窗口大小等设置被重置为默认
+            · 修复：更新或删除旧启动器文件夹后设置丢失（配置与背景图自动备份并恢复）
+            · 修复：勾选「使用高性能显卡」不生效（改为启动前写入显卡首选项）
+            · 修复：联机列表点进服务器只启动游戏、不直接进服（1.20+ 使用 quickPlayMultiplayer）
+            · 新增：设置页分类（启动 / 个性化 / 其他）
+            · 新增：设置 → 其他 →「内存优化」（清空 Windows 待机缓存「已缓存」，与 PCL2 一致，需管理员授权）
+            · 新增：同一台电脑任意目录登录一次后，其他目录的启动器自动登录
+            · 优化：下载 Java 改为按并发数并行下载，进度与速度显示在下载悬浮球
+            · 优化：启动器窗口可自由拖出 / 拉出屏幕范围
+
+            v0.1.16beta
             · 新增：Mod 列表支持批量更新与逐个启停（复选框即时生效）
             · 新增：自定义下载支持批量链接、下载队列、暂停继续与历史记录
             · 新增：设置页「标题栏」（无 / 默认 / 文本 / 图片，图片可清除）
@@ -3553,7 +3731,7 @@ public final class App extends Application {
             · 优化：自定义下载默认使用 Windows「下载」文件夹并记住上次选择的目录
             · 优化：大文件分片临时文件移入隐藏目录，下载结束自动清理
             · 优化：设置页「窗口大小」真正调整启动器窗口，手拉窗口后显示「自定义」
-            · 优化：窗口拉伸与拖动限制在屏幕可视区内，不会遮挡任务栏或被拖出屏幕
+            · 优化：设置页「窗口大小」预设不会超过屏幕可视区
             · 修复：背景图下列表文字对比度过低看不清
             · 修复：多行链接输入框样式与其他输入框不一致
 
@@ -3712,6 +3890,29 @@ public final class App extends Application {
         } catch (Exception ex) {
             showToast("导入失败（不是有效的 YHCL 配置）：" + ex.getMessage(), true);
         }
+    }
+
+    /**
+     * 设置页「内存优化」：清空 Windows 待机缓存（任务管理器「内存 → 已缓存」），与 PCL2 百宝箱一致。
+     * 该操作需要管理员权限，点击时弹 UAC 提权，由 {@link MemPurge} 子进程执行后回传结果。
+     */
+    private void optimizeMemory(Button btn, Label info) {
+        btn.setDisable(true);
+        info.setText("正在优化…（请在弹窗中点「是」授权）");
+        pool.execute(() -> {
+            String text = MemPurge.runElevated();
+            Platform.runLater(() -> {
+                btn.setDisable(false);
+                info.setText(text);
+                log("内存优化：" + text);
+            });
+        });
+    }
+
+    /** 内存优化卡片旁的实时文字：当前待机缓存（任务管理器里的「已缓存」） */
+    private static String memLabelText() {
+        long mb = MemPurge.standbyMB();
+        return mb >= 0 ? "当前已缓存约 " + mb + " MB" : "";
     }
 
     /** 设置页「删除缓存」：清理日志与扫描缓存（不动 cache 目录 / 存档 / Mod / 设置） */
@@ -4877,11 +5078,37 @@ public final class App extends Application {
         ball.setCursor(Cursor.HAND);
         ball.setVisible(false);
         ball.setOnMouseClicked(e -> {
+            if (ballForLaunch) {
+                // 启动游戏的下载阶段：点一下即取消启动（中止下载，启动流程会以取消收尾）
+                launchCancelled = true;
+                if (mc.monitor.running()) mc.monitor.cancelAndDelete();
+                log("已取消启动（点击悬浮球电源键）");
+                syncDlTicker();
+                return;
+            }
             showPage(downloadPage, "下载详情");
             refreshDownload();
         });
-        Tooltip.install(ball, new Tooltip("查看下载进度"));
+        ballTip = new Tooltip("查看下载进度");
+        Tooltip.install(ball, ballTip);
         return ball;
+    }
+
+    /** 悬浮球图标/提示随「启动中 / 普通下载」切换 */
+    private void updateBallIcon() {
+        if (ballIcon == null) return;
+        if (ballForLaunch) {
+            ballIcon.setContent(ICON_POWER);
+            // 电源键的视觉中心在 (12, 12)，与圆环中心对齐
+            ballIcon.setTranslateX(-12);
+            ballIcon.setTranslateY(-12);
+            if (ballTip != null) ballTip.setText("点击取消启动");
+        } else {
+            ballIcon.setContent(ICON_DOWNLOAD);
+            ballIcon.setTranslateX(-12);
+            ballIcon.setTranslateY(-10.5);
+            if (ballTip != null) ballTip.setText("查看下载进度");
+        }
     }
 
     /** 下载详情页：全过程可视化（总进度、速度、耗时、失败数、逐文件状态、实时输出） */
@@ -4975,6 +5202,9 @@ public final class App extends Application {
     /** 下载开始：弹出悬浮球 + 启动刷新定时器 */
     private void onDownloadStart(String title) {
         lastDownloadTitle = title;
+        // 启动游戏的下载阶段用电源键图标（点击取消启动）；其他下载仍为下载图标
+        ballForLaunch = title != null && title.startsWith("启动 ");
+        updateBallIcon();
         mc.monitor.begin(title);
         dlListCount = -1;
         dlSig = -1;
@@ -4989,6 +5219,7 @@ public final class App extends Application {
 
     /** 下载结束：悬浮球切到结果态并延迟淡出，详情页保留最后一次结果 */
     private void onDownloadEnd() {
+        ballForLaunch = false;   // 结果态恢复成普通下载球（点击查看详情）
         dlStopBtn.setDisable(true);
         dlCancelBtn.setDisable(true);
         dlStopBtn.setText("暂停下载");
@@ -5130,7 +5361,8 @@ public final class App extends Application {
         switch (m.phase()) {
             case DONE -> setBallState(ICON_DONE, "download-ball-done");
             case FAILED, ABORTED -> setBallState(ICON_FAIL, "download-ball-fail");
-            default -> setBallState(ICON_DOWNLOAD, null);
+            // 启动游戏的下载阶段显示电源键（点击取消启动），普通下载显示下载图标
+            default -> setBallState(ballForLaunch ? ICON_POWER : ICON_DOWNLOAD, null);
         }
 
         if (dlListCount != total) {
@@ -5160,6 +5392,8 @@ public final class App extends Application {
             else downloadBall.getStyleClass().setAll("download-ball", extraClass);
         }
         ballIcon.setContent(icon);
+        // 电源键视觉中心在 (12,12)，其余图标在 (12,10.5)：分别对齐圆环中心
+        ballIcon.setTranslateY(ICON_POWER.equals(icon) ? -12 : -10.5);
     }
 
     private static String fmtDur(long ms) {
@@ -9245,7 +9479,7 @@ public final class App extends Application {
 
     /* ==================== 设置页 ==================== */
     private VBox buildSettings() {
-        Label title = new Label("设置（改动自动保存）");
+        Label title = new Label("设置");
         title.getStyleClass().add("h2");
 
         /* 游戏目录 */
@@ -10107,6 +10341,19 @@ public final class App extends Application {
         VBox cacheCard = new VBox(10, cacheTip, cacheDesc, clearCacheBtn);
         cacheCard.getStyleClass().add("card");
 
+        /* ---- 内存优化（同 PCL2 百宝箱：清空待机缓存「已缓存」） ---- */
+        Label memOptTip = new Label("内存优化");
+        memOptTip.getStyleClass().add("muted");
+        Label memOptInfo = new Label(memLabelText());
+        memOptInfo.getStyleClass().addAll("muted", "small");
+        Button memOptBtn = new Button("立即优化");
+        memOptBtn.getStyleClass().add("accent-btn");
+        HBox memOptRow = new HBox(10, memOptBtn, memOptInfo);
+        memOptRow.setAlignment(Pos.CENTER_LEFT);
+        memOptBtn.setOnAction(e -> optimizeMemory(memOptBtn, memOptInfo));
+        VBox memOptCard = new VBox(10, memOptTip, memOptRow);
+        memOptCard.getStyleClass().add("card");
+
         /* ---- 问题反馈（GitHub / Gitee Issues，自动附带诊断信息） ---- */
         Label fbTip = new Label("问题反馈");
         fbTip.getStyleClass().add("muted");
@@ -10128,12 +10375,43 @@ public final class App extends Application {
         VBox fbCard = new VBox(10, fbTip, fbDesc, fbBtns);
         fbCard.getStyleClass().add("card");
 
-        VBox panel = new VBox(16, title, dirCard, memCard, javaCard, dlCard, winCard, titleCard, skinCard, bgCard, musicCard, advCard, aboutCard, bakCard, cacheCard, fbCard);
-        panel.getStyleClass().add("panel");
-
-                ScrollPane scroll = new ScrollPane(panel);
+        /* 设置页分类：启动 / 个性化 / 其他（左侧切换，右侧显示对应卡片） */
+        VBox cardHost = new VBox(16);
+        cardHost.getStyleClass().add("panel");
+        ScrollPane scroll = new ScrollPane(cardHost);
         wrapScroll(scroll);
         settingsScroll = scroll;
+
+        List<Node> startCards = List.of(memCard, javaCard, dlCard, winCard, dirCard);
+        List<Node> customCards = List.of(titleCard, skinCard, bgCard, musicCard);
+        List<Node> otherCards = List.of(advCard, bakCard, cacheCard, memOptCard, fbCard, aboutCard);
+
+        ToggleGroup catTg = new ToggleGroup();
+        ToggleButton catStart = settingsCatButton("启动", catTg);
+        ToggleButton catCustom = settingsCatButton("个性化", catTg);
+        ToggleButton catOther = settingsCatButton("其他", catTg);
+        HBox catNav = new HBox(8, catStart, catCustom, catOther);
+        catNav.setAlignment(Pos.CENTER_LEFT);
+        for (Node n : startCards) settingCatOf.put(n, catStart);
+        for (Node n : customCards) settingCatOf.put(n, catCustom);
+        for (Node n : otherCards) settingCatOf.put(n, catOther);
+
+        Runnable[] switchCat = new Runnable[1];
+        switchCat[0] = () -> {
+            Toggle t = catTg.getSelectedToggle();
+            cardHost.getChildren().setAll(t == catCustom ? customCards
+                    : t == catOther ? otherCards : startCards);
+            scroll.setVvalue(0);
+        };
+        catTg.selectedToggleProperty().addListener((o, a, b) -> {
+            if (b == null) {   // 不允许取消选中，保持始终有一个分类
+                if (a != null) a.setSelected(true);
+                return;
+            }
+            switchCat[0].run();
+        });
+        catStart.setSelected(true);
+        switchCat[0].run();
 
         // 全局搜索：设置页各项都能搜到，回车跳转并定位到对应卡片
         cardHitsByKind.put("settings", List.of(
@@ -10168,9 +10446,20 @@ public final class App extends Application {
                 settingHit("问题反馈", "设置 · 提交 Bug / 附带诊断信息", fbCard,
                         "反馈 问题 bug 提交 issue github gitee 报告 日志 诊断")));
 
-        VBox page = new VBox(scroll);
+        VBox body = new VBox(14, catNav, scroll);
         VBox.setVgrow(scroll, Priority.ALWAYS);
+        VBox.setVgrow(body, Priority.ALWAYS);
+        VBox page = new VBox(14, title, body);
+        VBox.setVgrow(page, Priority.ALWAYS);
         return page;
+    }
+
+    /** 设置页分类按钮（横向排列：启动 / 个性化 / 其他） */
+    private ToggleButton settingsCatButton(String text, ToggleGroup tg) {
+        ToggleButton b = new ToggleButton(text);
+        b.setToggleGroup(tg);
+        b.getStyleClass().add("cat-btn");
+        return b;
     }
 
     /** 设置项搜索条目：跳转设置页、滚动到对应卡片并高亮 */
@@ -10181,6 +10470,9 @@ public final class App extends Application {
     private void openSettingCard(Node card, String name) {
         showPage(settingsPage, "设置");
         if (card == null) return;
+        // 目标卡片可能在别的分类里：先切到它所在的分类，再滚动定位
+        ToggleButton cat = settingCatOf.get(card);
+        if (cat != null && !cat.isSelected()) cat.setSelected(true);
         Platform.runLater(() -> {
             if (settingsScroll != null && settingsScroll.getContent() instanceof Parent content) {
                 content.applyCss();
@@ -11474,6 +11766,7 @@ public final class App extends Application {
         profile.name = userField.getText().trim().isEmpty() ? "Steve" : userField.getText().trim();
         updateAccountUi();
         saveConfig();
+        clearSharedAccount();   // 主动注销才清共享登录态（其他位置下次启动不再自动登录）
         log("已注销账户，切换到离线模式。");
     }
 
@@ -11721,6 +12014,37 @@ public final class App extends Application {
     }
 
     /** 游戏进程启动后：设置 Windows 高性能显卡偏好（DirectX UserGpuPreferences 注册表） */
+    /** 启动前写入高性能显卡偏好：Windows 在进程创建时读取该设置，启动后才写就只能下次生效 */
+    private void preApplyHighPerfGpu(String javaPath) {
+        List<String> cands = new ArrayList<>();
+        if (javaPath != null && !javaPath.isBlank()) {
+            try {
+                Path jp = Path.of(javaPath.trim());
+                Path w = jp.resolveSibling("javaw.exe");
+                cands.add(Files.exists(w) ? w.toString() : jp.toString());
+            } catch (Exception ignored) { }
+        }
+        Path rt = Launcher.appDir().resolve("runtime/jre21-lite/bin");
+        for (String n : new String[]{"YHCL.exe", "javaw.exe"}) {
+            Path p = rt.resolve(n);
+            if (Files.exists(p)) cands.add(p.toString());
+        }
+        for (String exe : cands) writeGpuPreference(exe);
+    }
+
+    /** 写 Windows 图形首选项（等价于 设置→系统→显示→图形→该程序→高性能） */
+    private void writeGpuPreference(String exe) {
+        try {
+            int rc = new ProcessBuilder("reg", "add",
+                    "HKCU\\Software\\Microsoft\\DirectX\\UserGpuPreferences",
+                    "/v", exe, "/t", "REG_SZ", "/d", "GpuPreference=2;", "/f")
+                    .redirectErrorStream(true).start().waitFor();
+            if (rc == 0) log("已设置高性能显卡偏好（启动前）：" + exe);
+        } catch (Exception ex) {
+            log("设置高性能显卡偏好失败：" + ex.getMessage());
+        }
+    }
+
     private void applyHighPerfGpu(Process p) {
         try {
             String exe = p.info().command().orElse("");
@@ -11987,6 +12311,7 @@ public final class App extends Application {
         launchProg.setProgress(0);
         statusLabel.setText("正在准备启动…");
         quietDownloadNotice = true;   // 启动不是下载任务：结束时静默，不弹托盘「下载完成」
+        launchCancelled = false;      // 本次启动未取消（点悬浮球电源键时才置 true）
         onDownloadStart("启动 " + id);
         // 组装该版本的启动覆盖项
         MinecraftService.LaunchOpts opts = new MinecraftService.LaunchOpts();
@@ -12062,6 +12387,8 @@ public final class App extends Application {
                     log("如游戏异常退出，请先把上述 Mod 移出 mods 目录（或开启版本隔离，让各版本用独立 mods 目录）。");
                     Platform.runLater(() -> showToast("检测到 " + badMods.size() + " 个不兼容 Mod，可能启动失败（详见日志）", true));
                 }
+                // 高性能显卡偏好必须在进程创建前写好才有用（启动后再写只对下次生效）
+                if (highPerfGpu) preApplyHighPerfGpu(opts.javaPath);
                 Process p = mc.launch(id, profile, this::log,
                         d -> Platform.runLater(() -> launchProg.setProgress(d / 100.0)), opts);
                 mc.monitor.finishOk();
@@ -12109,6 +12436,15 @@ public final class App extends Application {
                 mc.monitor.finishFail(ex.getMessage());
                 Platform.runLater(() -> {
                     onDownloadEnd();
+                    boolean cancelled = launchCancelled;
+                    launchCancelled = false;
+                    if (cancelled) {
+                        // 用户主动点悬浮球取消：不弹「启动失败」，只在上方弹一条提示
+                        log("启动已取消（点击悬浮球电源键）");
+                        statusLabel.setText("启动已取消");
+                        showToast("启动已取消", false);
+                        return;
+                    }
                     log("启动失败：" + ex.getMessage());
                     statusLabel.setText("启动失败");
                     alert("启动失败", ex.getMessage());
@@ -13092,9 +13428,9 @@ public final class App extends Application {
         Button dl = new Button("下载 Java " + need);
         dl.getStyleClass().add("accent-btn");
         dl.setOnAction(e -> {
-            dl.setDisable(true);
-            open.setDisable(true);
-            dl.setText("正在下载…");
+            // 点击后立刻关闭弹窗，下载进度改由右下角下载球展示
+            st.close();
+            onDownloadStart("下载 Java " + need + "：");
             pool.submit(() -> {
                 String got = null;
                 try {
@@ -13106,15 +13442,14 @@ public final class App extends Application {
                 Platform.runLater(() -> {
                     if (ok != null) {
                         JavaLocator.clearCache();
+                        mc.monitor.setPhase(MinecraftService.Phase.DONE, "Java " + need + " 已就绪");
                         showToast("Java " + need + " 已就绪，请再次点击「启动游戏」", false);
                         log("Java " + need + " 已安装：" + ok);
-                        st.close();
                     } else {
-                        dl.setDisable(false);
-                        open.setDisable(false);
-                        dl.setText("下载 Java " + need);
+                        mc.monitor.setPhase(MinecraftService.Phase.FAILED, "Java " + need + " 下载失败");
                         showToast("Java 下载失败，请改用「打开 Java 官网」手动安装", true);
                     }
+                    onDownloadEnd();
                 });
             });
         });
@@ -14959,15 +15294,17 @@ public final class App extends Application {
     }
 
     private void loadConfig() {
-        if (!Files.exists(CONFIG)) {
-            // 未保存过配置：采用按本机内存推算的默认值
-            mc.memoryMB = defaultMemory();
-            return;
-        }
+        // 加载完成前禁止保存（见 loading 字段注释）：否则启动阶段控件初始化会把默认值写进 config
+        loading = true;
         try {
+            if (!Files.exists(CONFIG)) {
+                // 未保存过配置：采用按本机内存推算的默认值
+                mc.memoryMB = defaultMemory();
+                return;
+            }
             Config c = mapper.readValue(CONFIG.toFile(), Config.class);
-            loading = true;
-            try {
+            {
+
                 // 恢复上次窗口大小（边缘拉伸后保存的；旧配置 0 = 用默认）；超出屏幕可视区时收缩，避免压住任务栏
                 if (mainStage != null && c.winW >= 980 && c.winH >= 660) {
                     javafx.geometry.Rectangle2D vb = javafx.stage.Screen.getPrimary().getVisualBounds();
@@ -15006,6 +15343,9 @@ public final class App extends Application {
                 if (accountType.isBlank() && !accountToken.isBlank()) accountType = "microsoft";
                 authApi = c.authApi == null ? "" : c.authApi;
                 authClientToken = c.authClientToken == null ? "" : c.authClientToken;
+                // 跨目录共享登录态：本机任意位置的启动器登录一次即可共用；本目录旧配置的账号也会写进共享文件
+                loadSharedAccount();
+                if (!accountToken.isBlank()) saveSharedAccount();
 
                 // 收藏（模组/整合包/材质包/光影）
                 synchronized (favList) {
@@ -15100,6 +15440,7 @@ public final class App extends Application {
                 offlineSkin = c.offlineSkin == null || c.offlineSkin.isBlank() ? "random" : c.offlineSkin;
                 customSkinFile = c.customSkinFile == null ? "" : c.customSkinFile;
                 customBgFile = c.customBgFile == null ? "" : c.customBgFile;
+                restoreBackupBg();   // 背景图文件随文件夹被删掉时，从备份补回
                 customBgDim = c.customBgDim >= 0 && c.customBgDim <= 0.8 ? c.customBgDim : 0.35;
                 bgFitMode = bgFitKey(bgFitText(c.customBgFit == null ? "smart" : c.customBgFit));
                 customDlDir = c.customDlDir == null ? "" : c.customDlDir;
@@ -15170,11 +15511,17 @@ public final class App extends Application {
                 }
                 updateAccountUi();
                 log("配置已加载：" + CONFIG.toAbsolutePath());
-            } finally {
-                loading = false;
             }
         } catch (Exception ex) {
             log("读取配置失败：" + ex.getMessage());
+            // 备份损坏的配置，避免随后用默认值覆盖、彻底失去手工恢复的机会
+            try {
+                Path bad = CONFIG.resolveSibling("config.json.bad-" + System.currentTimeMillis());
+                Files.copy(CONFIG, bad);
+                log("已备份无法解析的配置：" + bad);
+            } catch (Exception ignored) { }
+        } finally {
+            loading = false;
         }
     }
 
@@ -15253,7 +15600,12 @@ public final class App extends Application {
             c.uiLang = uiLang;
             synchronized (favList) { c.favorites = new ArrayList<>(favList); }
             synchronized (serverList) { c.servers = new ArrayList<>(serverList); }
-            mapper.writerWithDefaultPrettyPrinter().writeValue(CONFIG.toFile(), c);
+            // 原子保存：先写临时文件再替换，避免保存瞬间进程被结束/断电导致 config.json 半截或清零
+            Path tmp = CONFIG.resolveSibling("config.json.tmp");
+            mapper.writerWithDefaultPrettyPrinter().writeValue(tmp.toFile(), c);
+            Files.move(tmp, CONFIG, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            mirrorConfigToBackup();   // 同步备份到用户目录：整个 exe 文件夹被删掉重建后能恢复
+            saveSharedAccount();   // 登录 / 退出登录 / token 刷新后同步给其他目录的启动器
         } catch (Exception ex) {
             log("保存配置失败：" + ex.getMessage());
         }

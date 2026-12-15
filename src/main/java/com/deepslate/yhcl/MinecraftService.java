@@ -3158,27 +3158,64 @@ public final class MinecraftService {
             log.accept("下载 Java " + major + " 失败：" + e.getMessage());
             return null;
         }
-        int ok = 0, fail = 0;
+        // 先收集需要下载的文件，一次性登记到下载监控（右下角下载球显示进度与速度）
+        List<String> namesToGet = new ArrayList<>();
+        List<JsonNode> nodesToGet = new ArrayList<>();
         Iterator<String> it = files.fieldNames();
         while (it.hasNext()) {
             String name = it.next();
             JsonNode f = files.get(name);
             if (!"file".equals(f.path("type").asText())) continue;
-            JsonNode raw = f.path("downloads").path("raw");
-            String url = raw.path("url").asText("");
-            if (url.isBlank()) continue;
-            // BMCLAPI 不代理 mojang 的对象存储时仍保留官方地址，代理时改写主机
-            if (!usedBase.contains("mojang.com") && url.startsWith("https://launcher.mojang.com"))
-                url = usedBase + url.substring("https://launcher.mojang.com".length());
-            Path dest = target.resolve(name.replace('/', File.separatorChar));
-            try {
-                Files.createDirectories(dest.getParent());
-                downloadFile(url, dest, raw.path("sha1").asText(""), 120);
-                ok++;
-            } catch (Exception ex) {
-                fail++;
-            }
+            if (f.path("downloads").path("raw").path("url").asText("").isBlank()) continue;
+            namesToGet.add(name);
+            nodesToGet.add(f);
         }
+        boolean tracked = monitor.running();
+        int base = tracked ? monitor.addBatch(namesToGet) : -1;
+        if (tracked) monitor.setPhase(Phase.DOWNLOAD, "下载 Java " + major + "…");
+        // 400+ 个小文件按「下载并发数」并行拉取（原来逐个串行，详情页并发常年显示 1）
+        java.util.concurrent.atomic.AtomicInteger okCount = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger failCount = new java.util.concurrent.atomic.AtomicInteger();
+        int threads = Math.max(1, Math.min(dlThreads(), Math.max(1, namesToGet.size())));
+        final String baseUrl = usedBase;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            for (int i = 0; i < namesToGet.size(); i++) {
+                final int ii = i;
+                pool.submit(() -> {
+                    String name = namesToGet.get(ii);
+                    JsonNode raw = nodesToGet.get(ii).path("downloads").path("raw");
+                    String url = raw.path("url").asText("");
+                    // BMCLAPI 不代理 mojang 的对象存储时仍保留官方地址，代理时改写主机
+                    if (!baseUrl.contains("mojang.com") && url.startsWith("https://launcher.mojang.com"))
+                        url = baseUrl + url.substring("https://launcher.mojang.com".length());
+                    Path dest = target.resolve(name.replace('/', File.separatorChar));
+                    int idx = tracked ? base + ii : -1;
+                    if (tracked) monitor.markDownloading(idx);
+                    try {
+                        Files.createDirectories(dest.getParent());
+                        downloadFile(url, dest, raw.path("sha1").asText(""), 120);
+                        okCount.incrementAndGet();
+                        if (tracked) monitor.markDone(idx, dest);
+                    } catch (Exception ex) {
+                        failCount.incrementAndGet();
+                        if (tracked) monitor.markFailed(idx, "下载失败");
+                    }
+                });
+            }
+            pool.shutdown();
+            // 暂停/取消由 downloadFile 内部处理：这里只是等这一批全部结束
+            try {
+                while (!pool.awaitTermination(500, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    if (Thread.currentThread().isInterrupted()) break;
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        int ok = okCount.get(), fail = failCount.get();
         if (Files.isRegularFile(exe)) {
             log.accept("Java " + major + " 已下载完成（" + ok + " 个文件）：" + target);
             JavaLocator.addCached(target);

@@ -209,6 +209,25 @@
   -fx-font-weight: 700;
 }
 
+/* ---- 设置页分类导航（启动 / 个性化 / 其他） ---- */
+.cat-btn {
+  -fx-background-color: transparent;
+  -fx-text-fill: #33505c;
+  -fx-background-radius: 12;
+  -fx-padding: 10 16;
+  -fx-font-size: 13px;
+  -fx-cursor: hand;
+}
+.cat-btn:hover { -fx-background-color: rgba(255, 255, 255, 0.55); -fx-text-fill: #22333b; }
+.cat-btn:selected {
+  -fx-background-color: rgba(45, 212, 191, 0.18);
+  -fx-text-fill: #0b7a72;
+  -fx-font-weight: 700;
+}
+.custom-bg .cat-btn { -fx-text-fill: tx-solid-3; }
+.custom-bg .cat-btn:hover { -fx-text-fill: tx-solid; }
+.custom-bg .cat-btn:selected { -fx-text-fill: #2dd4bf; }
+
 /* ---- 输入框 ---- */
 .dark-box {
   -fx-background-color: rgba(255, 255, 255, 0.82);
