@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -988,6 +989,19 @@ public final class MinecraftService {
         } catch (NumberFormatException e) {
             return false;
         }
+    }
+
+    /**
+     * 1.20 及以后用 Quick Play（--quickPlayMultiplayer）直连服务器：
+     * 从 1.20 起 Mojang 去掉了 --server/--port 的自动进服行为，只保留 Quick Play。
+     */
+    private static boolean usesQuickPlay(String mcVer) {
+        if (mcVer == null || mcVer.isBlank()) return false;
+        Matcher m = Pattern.compile("(\\d+)\\.(\\d+)").matcher(mcVer);
+        if (!m.find()) return false;
+        int major = parseIntSafe(m.group(1));
+        int minor = parseIntSafe(m.group(2));
+        return major > 1 || (major == 1 && minor >= 20);
     }
 
     /** 比较 Forge 版本是否不超过 limit（limit 位数少于 selected 时只比前几段） */
@@ -2098,11 +2112,19 @@ public final class MinecraftService {
                 if (ci > 0 && sip.indexOf(':') == ci) { host = sip.substring(0, ci); port = sip.substring(ci + 1); }
                 else { host = sip; port = "25565"; }
             }
-            game.add("--server");
-            game.add(host);
-            game.add("--port");
-            game.add(port);
-            log.accept("启动后自动进入服务器：" + host + ":" + port);
+            // 1.20 起 Mojang 移除了 --server/--port 的自动进服，改用 Quick Play 参数；
+            // 老版本继续用 --server/--port，否则游戏会正常启动但停在主菜单
+            if (usesQuickPlay(getMcVersion(id))) {
+                game.add("--quickPlayMultiplayer");
+                game.add(host.contains(":") ? "[" + host + "]:" + port : host + ":" + port);
+                log.accept("启动后自动进入服务器（Quick Play）：" + host + ":" + port);
+            } else {
+                game.add("--server");
+                game.add(host);
+                game.add("--port");
+                game.add(port);
+                log.accept("启动后自动进入服务器：" + host + ":" + port);
+            }
         }
 
         // 窗口大小（自定义时传 --width/--height 给游戏主类）
@@ -2571,10 +2593,12 @@ public final class MinecraftService {
     }
 
     /**
-     * 大文件分片并发下载：先用 Range 探测总大小，把文件切成 4MB 的片并发下载到 .partN，
-     * 再合并写入 target。任何一步不支持/失败都返回 false，由调用方退回普通单流下载。
+     * 大文件分片并发下载：先用 Range 探测总大小，把文件切成 4MB 的片并发下载到
+     * 目标同级的隐藏目录 .yhcl-parts/&lt;文件名&gt;/pN（不散落在用户目录里），再合并写入 target。
+     * 任何一步不支持/失败都返回 false，由调用方退回普通单流下载。
      */
     private boolean downloadChunked(String url, Path target, long timeoutSec) {
+        Path partDir = null;
         List<Path> parts = new ArrayList<>();
         try {
             long total;
@@ -2596,11 +2620,16 @@ public final class MinecraftService {
             long chunkSize = Math.max(256 * 1024, Math.min(CHUNK_SIZE, total / 96));
             if (total / chunkSize > 256) chunkSize = (total + 255) / 256;
             int n = (int) ((total + chunkSize - 1) / chunkSize);
+            // 分片写进目标目录下的隐藏临时目录：用户目录里只看到 .tmp 本体，不会有几十个 part 文件
+            partDir = target.toAbsolutePath().resolveSibling(".yhcl-parts")
+                    .resolve(target.getFileName().toString());
+            Files.createDirectories(partDir);
+            try { Files.setAttribute(partDir, "dos:hidden", true); } catch (Exception ignored) { }
             List<Future<?>> fs = new ArrayList<>(n);
             for (int i = 0; i < n; i++) {
                 long from = i * chunkSize;
                 long to = Math.min(total, from + chunkSize) - 1;
-                Path part = target.resolveSibling(target.getFileName() + ".part" + i);
+                Path part = partDir.resolve("p" + i);
                 parts.add(part);
                 fs.add(CHUNK_POOL.submit((Callable<Void>) () -> {
                     monitor.gate();   // 暂停闸门
@@ -2662,18 +2691,30 @@ public final class MinecraftService {
                     }
                 }
             }
-            for (Path part : parts) { try { Files.deleteIfExists(part); } catch (IOException ignored) { } }
+            deletePartDir(partDir);   // 分片与临时目录一并清掉
             monitor.foldBytes(parts, target, total);   // 分片峰值归账到合并目标
             return true;
         } catch (Exception ex) {
             monitor.foldBytes(parts, target, 0);   // 失败：丢弃分片峰值记账
-            // 清理残留分片，调用方会退回普通单流下载
-            try (var stream = Files.list(target.getParent())) {
-                stream.filter(p -> p.getFileName().toString()
-                                .startsWith(target.getFileName() + ".part"))
-                        .forEach(p -> { try { Files.deleteIfExists(p); } catch (IOException ignored) { } });
-            } catch (IOException ignored) { }
+            deletePartDir(partDir);                // 清理残留分片，调用方会退回普通单流下载
             return false;
+        }
+    }
+
+    /** 删除分片临时目录（含空的 .yhcl-parts 父目录）：递归删、忽略失败 */
+    private static void deletePartDir(Path partDir) {
+        if (partDir == null) return;
+        try (var s = Files.walk(partDir)) {
+            s.sorted(Comparator.reverseOrder()).forEach(p -> {
+                try { Files.deleteIfExists(p); } catch (IOException ignored) { }
+            });
+        } catch (IOException ignored) { }
+        Path parent = partDir.getParent();
+        if (parent != null && parent.getFileName() != null
+                && ".yhcl-parts".equals(parent.getFileName().toString())) {
+            try (var s = Files.list(parent)) {
+                if (s.findAny().isEmpty()) Files.deleteIfExists(parent);
+            } catch (IOException ignored) { }
         }
     }
 
@@ -4594,6 +4635,96 @@ public final class MinecraftService {
         });
     }
 
+    /* ============ 自定义下载（任意直链，作多线程下载器用） ============ */
+
+    /** 从 URL 提取文件名（去 query、URL 解码、过滤非法字符），取不到则用 download-时间戳 */
+    public static String fileNameFromUrl(String url) {
+        String s = url == null ? "" : url;
+        int cut = s.length();
+        int q = s.indexOf('?');
+        if (q >= 0) cut = Math.min(cut, q);
+        int h = s.indexOf('#');
+        if (h >= 0) cut = Math.min(cut, h);
+        s = s.substring(0, cut);
+        String name = s.substring(s.lastIndexOf('/') + 1);
+        try {
+            name = java.net.URLDecoder.decode(name, StandardCharsets.UTF_8);
+        } catch (Exception ignored) { }
+        name = name.replaceAll("[\\\\/:*?\"<>|]", "_").trim();
+        return name.isBlank() ? "download-" + System.currentTimeMillis() : name;
+    }
+
+    /**
+     * 自定义下载：任意 http/https 直链 → 指定目录。
+     * 大文件优先走 Range 分片并发（并发数 = 设置页线程数），不支持 Range 自动退回单流；
+     * 进度/暂停/取消由共享 monitor 控制，界面直接读取。
+     */
+    public Path downloadCustom(String url, Path destDir, String fileName)
+            throws IOException, InterruptedException {
+        String u = url == null ? "" : url.trim();
+        if (!u.startsWith("http://") && !u.startsWith("https://"))
+            throw new IOException("只支持 http/https 直链");
+        Files.createDirectories(destDir);
+        String name = (fileName == null || fileName.isBlank())
+                ? fileNameFromUrl(u) : fileName.trim().replaceAll("[\\\\/:*?\"<>|]", "_");
+        Path target = destDir.resolve(name);
+        // 保留上次未完成的 .tmp：支持断点续传（重启启动器后也能接着下）
+        Path tmp = destDir.resolve(name + ".tmp");
+
+        // 先探测总大小：分片与进度条都依赖它
+        long total = -1;
+        try {
+            HttpRequest probe = HttpRequest.newBuilder(URI.create(u))
+                    .timeout(Duration.ofSeconds(20))
+                    .header("Range", "bytes=0-0").GET().build();
+            HttpResponse<Void> pr = HTTP.send(probe, HttpResponse.BodyHandlers.discarding());
+            if (pr.statusCode() == 206) {
+                String cr = pr.headers().firstValue("Content-Range").orElse("");
+                int slash = cr.lastIndexOf('/');
+                if (slash >= 0) {
+                    try { total = Long.parseLong(cr.substring(slash + 1).trim()); }
+                    catch (NumberFormatException ignored) { }
+                }
+            } else if (pr.statusCode() == 200) {
+                total = pr.headers().firstValueAsLong("Content-Length").orElse(-1);
+            }
+            if (total > 0) monitor.noteItemSize(target, total);
+        } catch (Exception ignored) { }
+        // 上次已经下完（.tmp 大小与总大小一致）：直接落盘，不再重下
+        if (total > 0 && Files.exists(tmp) && Files.size(tmp) == total) {
+            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            monitor.registerDownloaded(target);
+            return target;
+        }
+        monitor.setNote("正在下载：" + name);
+
+        if (monitor.cancelRequested()) throw new IOException("下载已取消");
+        boolean chunked = total > CHUNK_MIN && downloadChunked(u, tmp, 600);
+        if (!chunked) {
+            long offset = Files.exists(tmp) ? Files.size(tmp) : 0;
+            HttpRequest.Builder rb = HttpRequest.newBuilder(URI.create(u))
+                    .timeout(Duration.ofMinutes(10)).GET();
+            if (offset > 0) rb.header("Range", "bytes=" + offset + "-");
+            HttpResponse<InputStream> resp = HTTP.send(rb.build(), HttpResponse.BodyHandlers.ofInputStream());
+            int sc = resp.statusCode();
+            if (sc == 416) {   // 续传点越界：丢掉残留从头下
+                Files.deleteIfExists(tmp);
+                offset = 0;
+                resp = HTTP.send(HttpRequest.newBuilder(URI.create(u))
+                        .timeout(Duration.ofMinutes(10)).GET().build(),
+                        HttpResponse.BodyHandlers.ofInputStream());
+                sc = resp.statusCode();
+            }
+            if (sc / 100 != 2) throw new IOException("下载失败 HTTP " + sc);
+            long cl = resp.headers().firstValueAsLong("Content-Length").orElse(-1);
+            if (cl > 0 && total <= 0) monitor.noteItemSize(target, (sc == 206 ? offset : 0) + cl);
+            copyLimited(resp.body(), tmp, sc == 206 && offset > 0);
+        }
+        Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+        monitor.registerDownloaded(target);
+        return target;
+    }
+
     /* ============ Mod 双源下载（Modrinth 优先，缓慢自动切 CurseForge） ============ */
 
     /** CF 文件下载 URL 组：CDN 三主机 + 按 ID 寻址的 CurseMaven 兜底 */
@@ -5883,6 +6014,40 @@ public final class MinecraftService {
     /** Mod 更新结果：本地文件名 → 可更新到的最新版本（newFileName 与本地不同即有更新） */
     public record ModUpdate(String fileName, String newFileName, String newVersion, String projectId) {}
 
+    /** 最新版本文件下载信息（批量更新用） */
+    public record ModFileInfo(String fileName, String url, String sha1) {}
+
+    /** 取 Modrinth 项目最新版本的下载地址（优先匹配当前游戏版本）；无可用版本返回 null */
+    public ModFileInfo latestModFile(String projectId, String mcVersion) throws Exception {
+        return latestModFile(projectId, mcVersion, "");
+    }
+
+    public ModFileInfo latestModFile(String projectId, String mcVersion, String loader) throws Exception {
+        HttpRequest pr = HttpRequest.newBuilder(
+                        URI.create("https://api.modrinth.com/v2/project/" + projectId + "/version?x=1"
+                                + modrinthVersionQuery(mcVersion, loader)))
+                .timeout(Duration.ofSeconds(15))
+                .header("User-Agent", "YHCL-Launcher").GET().build();
+        HttpResponse<String> resp = HTTP.send(pr, HttpResponse.BodyHandlers.ofString());
+        if (resp.statusCode() != 200) return null;
+        JsonNode versions = MAPPER.readTree(resp.body());
+        if (!versions.isArray()) return null;
+        for (JsonNode v : versions) {
+            if (mcVersion != null && !mcVersion.isBlank()) {
+                boolean match = false;
+                for (JsonNode gv : v.path("game_versions"))
+                    if (mcVersion.equals(gv.asText())) { match = true; break; }
+                if (!match) continue;
+            }
+            JsonNode f = v.path("files").path(0);
+            String url = f.path("url").asText("");
+            String name = f.path("filename").asText("");
+            if (!url.isBlank() && !name.isBlank())
+                return new ModFileInfo(name, url, f.path("hashes").path("sha1").asText(""));
+        }
+        return null;
+    }
+
     /**
      * 批量检查 Mod 更新（Modrinth）：
      * 1. 本地 jar 流式算 SHA1 → POST /v2/version_files 定位每个文件所属项目；
@@ -5890,6 +6055,13 @@ public final class MinecraftService {
      * 3. 最新文件名与本地不同 → 记为有更新。本地不在 Modrinth（CF-only / 自制 Mod）的条目跳过。
      */
     public List<ModUpdate> checkModUpdates(List<Path> jars, String mcVersion) throws Exception {
+        return checkModUpdates(jars, mcVersion, "");
+    }
+
+    /**
+     * 批量检查 Mod 更新：Modrinth（SHA1 定位 + 服务端按游戏版本/加载器过滤）+ CurseForge（文件指纹）。
+     */
+    public List<ModUpdate> checkModUpdates(List<Path> jars, String mcVersion, String loader) throws Exception {
         if (jars.isEmpty()) return List.of();
         Map<String, Path> byHash = new LinkedHashMap<>();
         for (Path p : jars) {
@@ -5903,52 +6075,227 @@ public final class MinecraftService {
         var hashes = body.putArray("hashes");
         byHash.keySet().forEach(hashes::add);
         body.put("algorithm", "sha1");
-        HttpRequest rq = HttpRequest.newBuilder(URI.create("https://api.modrinth.com/v2/version_files"))
-                .header("Content-Type", "application/json")
-                .header("User-Agent", "YHCL-Launcher")
-                .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
-                .build();
-        HttpResponse<String> resp = HTTP.send(rq, HttpResponse.BodyHandlers.ofString());
-        if (resp.statusCode() != 200)
-            throw new IOException("Modrinth version_files HTTP " + resp.statusCode());
-        JsonNode found = MAPPER.readTree(resp.body());
 
-        // pid → [本地文件名列表]（同项目多版本 Mod 分组比对）
         Map<String, List<String>> byProject = new LinkedHashMap<>();
-        for (String h : byHash.keySet()) {
-            JsonNode v = found.path(h);
-            if (v.isMissingNode() || !v.hasNonNull("project_id")) continue;   // 不在 Modrinth：跳过
-            byProject.computeIfAbsent(v.path("project_id").asText(), k -> new ArrayList<>())
-                    .add(byHash.get(h).getFileName().toString());
+        Map<String, List<String>> byProjectHash = new LinkedHashMap<>();
+        Set<String> hitFiles = new HashSet<>();
+        try {
+            HttpRequest rq = HttpRequest.newBuilder(URI.create("https://api.modrinth.com/v2/version_files"))
+                    .timeout(Duration.ofSeconds(20))
+                    .header("Content-Type", "application/json")
+                    .header("User-Agent", "YHCL-Launcher")
+                    .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
+                    .build();
+            HttpResponse<String> resp = HTTP.send(rq, HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() == 200) {
+                JsonNode found = MAPPER.readTree(resp.body());
+                for (String h : byHash.keySet()) {
+                    JsonNode v = found.path(h);
+                    if (v.isMissingNode() || !v.hasNonNull("project_id")) continue;
+                    byProject.computeIfAbsent(v.path("project_id").asText(), k -> new ArrayList<>())
+                            .add(byHash.get(h).getFileName().toString());
+                    byProjectHash.computeIfAbsent(v.path("project_id").asText(), k -> new ArrayList<>())
+                            .add(h);
+                    hitFiles.add(byHash.get(h).getFileName().toString());
+                }
+            }
+        } catch (Exception ignored) { }   // Modrinth 不可用也继续查 CurseForge
+
+        // 2/3. 每个项目取最新版本并比对文件名（并发，避免逐个串行等网络）
+        List<ModUpdate> out = Collections.synchronizedList(new ArrayList<>());
+        if (!byProject.isEmpty()) {
+            ExecutorService ex = Executors.newFixedThreadPool(Math.min(12, byProject.size()));
+            String query = modrinthVersionQuery(mcVersion, loader);
+            try {
+                List<Future<?>> fs = new ArrayList<>();
+                for (Map.Entry<String, List<String>> e : byProject.entrySet()) {
+                    List<String> localHashes = byProjectHash.getOrDefault(e.getKey(), List.of());
+                    fs.add(ex.submit(() -> {
+                        try {
+                            // 服务端过滤：只取当前游戏版本 + 当前加载器的版本，响应体从几 MB 降到几 KB
+                            HttpRequest pr = HttpRequest.newBuilder(URI.create(
+                                            "https://api.modrinth.com/v2/project/" + e.getKey()
+                                                    + "/version?x=1" + query))
+                                    .timeout(Duration.ofSeconds(15))
+                                    .header("User-Agent", "YHCL-Launcher").GET().build();
+                            HttpResponse<String> prResp = HTTP.send(pr, HttpResponse.BodyHandlers.ofString());
+                            if (prResp.statusCode() != 200) return;
+                            JsonNode versions = MAPPER.readTree(prResp.body());
+                            if (!versions.isArray()) return;
+                            JsonNode latest = null;
+                            for (JsonNode v : versions) {
+                                if (mcVersion == null || mcVersion.isBlank()) { latest = v; break; }
+                                boolean match = false;
+                                for (JsonNode gv : v.path("game_versions"))
+                                    if (mcVersion.equals(gv.asText())) { match = true; break; }
+                                if (match) { latest = v; break; }
+                            }
+                            if (latest == null) return;
+                            String newFile = latest.path("files").path(0).path("filename").asText("");
+                            String newVer = latest.path("version_number").asText("");
+                            String newSha = latest.path("files").path(0).path("hashes").path("sha1").asText("");
+                            if (newFile.isBlank()) return;
+                            // 内容相同（只是文件改名）不算更新
+                            for (String h : localHashes)
+                                if (!newSha.isBlank() && h.equalsIgnoreCase(newSha)) return;
+                            for (String local : e.getValue())
+                                if (!local.equalsIgnoreCase(newFile))
+                                    out.add(new ModUpdate(local, newFile, newVer, e.getKey()));
+                        } catch (Exception ignored) { }
+                    }));
+                }
+                for (Future<?> f : fs) f.get();
+            } finally {
+                ex.shutdownNow();
+            }
         }
 
-        // 2/3. 每个项目取最新版本并比对文件名
+        // 4. CurseForge 指纹匹配（Modrinth 未命中的 jar）
+        try {
+            List<Path> rest = new ArrayList<>();
+            for (Path p : jars)
+                if (!hitFiles.contains(p.getFileName().toString())) rest.add(p);
+            if (!rest.isEmpty()) out.addAll(checkCfUpdates(rest, mcVersion, loader));
+        } catch (Exception ignored) { }
+
+        return out;
+    }
+
+    private static final String CF_API = "https://mod.mcimirror.top/curseforge/v1/";
+
+    /** Modrinth 版本列表查询参数：按游戏版本 + 加载器服务端过滤 */
+    private static String modrinthVersionQuery(String mcVersion, String loader) {
+        StringBuilder q = new StringBuilder();
+        if (mcVersion != null && !mcVersion.isBlank())
+            q.append("&game_versions=")
+                    .append(URLEncoder.encode("[\"" + mcVersion + "\"]", StandardCharsets.UTF_8));
+        if (loader != null && !loader.isBlank())
+            q.append("&loaders=")
+                    .append(URLEncoder.encode("[\"" + loader + "\"]", StandardCharsets.UTF_8));
+        return q.toString();
+    }
+
+    private static int cfLoaderType(String loader) {
+        if (loader == null) return 0;
+        return switch (loader.toLowerCase(Locale.ROOT)) {
+            case "forge" -> 1;
+            case "fabric" -> 4;
+            case "quilt" -> 5;
+            case "neoforge" -> 6;
+            default -> 0;
+        };
+    }
+
+    /** CurseForge 更新检查：文件指纹批量匹配 → 项目最新文件与本地文件名比对 */
+    private List<ModUpdate> checkCfUpdates(List<Path> jars, String mcVersion, String loader) throws Exception {
+        Map<Long, Path> byFp = new LinkedHashMap<>();
+        for (Path p : jars) {
+            try { byFp.put(cfFingerprint(p), p); } catch (Exception ignored) { }
+        }
+        if (byFp.isEmpty()) return List.of();
+        var body = MAPPER.createObjectNode();
+        var arr = body.putArray("fingerprints");
+        byFp.keySet().forEach(arr::add);
+        HttpRequest rq = HttpRequest.newBuilder(URI.create(CF_API + "fingerprints"))
+                .timeout(Duration.ofSeconds(20))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body.toString())).build();
+        HttpResponse<String> resp = HTTP.send(rq, HttpResponse.BodyHandlers.ofString());
+        if (resp.statusCode() != 200) return List.of();
+        JsonNode matches = MAPPER.readTree(resp.body()).path("data").path("exactMatches");
         List<ModUpdate> out = new ArrayList<>();
-        for (Map.Entry<String, List<String>> e : byProject.entrySet()) {
-            HttpRequest pr = HttpRequest.newBuilder(URI.create("https://api.modrinth.com/v2/project/" + e.getKey() + "/version"))
-                    .header("User-Agent", "YHCL-Launcher")
-                    .GET().build();
-            HttpResponse<String> prResp = HTTP.send(pr, HttpResponse.BodyHandlers.ofString());
-            if (prResp.statusCode() != 200) continue;   // 单项目失败不影响其余
-            JsonNode versions = MAPPER.readTree(prResp.body());
-            if (!versions.isArray()) continue;
-            JsonNode latest = null;
-            for (JsonNode v : versions) {
-                if (mcVersion == null || mcVersion.isBlank()) { latest = v; break; }
-                boolean match = false;
-                for (JsonNode gv : v.path("game_versions")) if (mcVersion.equals(gv.asText())) { match = true; break; }
-                if (match) { latest = v; break; }   // versions 数组最新在前：第一个匹配当前版本的即目标
-            }
-            if (latest == null) continue;   // 没有支持当前游戏版本的版本：不提示（避免误导升级）
-            String newFile = latest.path("files").path(0).path("filename").asText("");
-            String newVer = latest.path("version_number").asText("");
-            if (newFile.isBlank()) continue;
-            for (String local : e.getValue()) {
-                if (!local.equalsIgnoreCase(newFile))
-                    out.add(new ModUpdate(local, newFile, newVer, e.getKey()));
-            }
+        if (!matches.isArray()) return out;
+        for (JsonNode m : matches) {
+            JsonNode file = m.path("file");
+            String fileName = file.path("fileName").asText("");
+            String modId = file.path("modId").asText("");
+            if (fileName.isBlank() || modId.isBlank()) continue;
+            Path local = null;
+            for (Path p : jars)
+                if (p.getFileName().toString().equalsIgnoreCase(fileName)) { local = p; break; }
+            if (local == null) continue;
+            try {
+                ModFileInfo latest = latestCfModFile(modId, mcVersion, loader);
+                if (latest == null) continue;
+                if (!latest.fileName().equalsIgnoreCase(fileName))
+                    out.add(new ModUpdate(fileName, latest.fileName(), latest.fileName(), "cf:" + modId));
+            } catch (Exception ignored) { }
         }
         return out;
+    }
+
+    /** CurseForge 项目最新文件（按游戏版本过滤），返回可直接下载的 CDN 地址 */
+    public ModFileInfo latestCfModFile(String cfModId, String mcVersion) throws Exception {
+        return latestCfModFile(cfModId, mcVersion, "");
+    }
+
+    public ModFileInfo latestCfModFile(String cfModId, String mcVersion, String loader) throws Exception {
+        String url = CF_API + "mods/" + cfModId + "/files?pageSize=50";
+        if (mcVersion != null && !mcVersion.isBlank())
+            url += "&gameVersion=" + URLEncoder.encode(mcVersion, StandardCharsets.UTF_8);
+        int lt = cfLoaderType(loader);
+        if (lt > 0) url += "&modLoaderType=" + lt;
+        HttpRequest rq = HttpRequest.newBuilder(URI.create(url))
+                .timeout(Duration.ofSeconds(20)).GET().build();
+        HttpResponse<String> resp = HTTP.send(rq, HttpResponse.BodyHandlers.ofString());
+        if (resp.statusCode() != 200) return null;
+        JsonNode data = MAPPER.readTree(resp.body()).path("data");
+        if (!data.isArray() || data.isEmpty()) return null;
+        JsonNode best = null;
+        long bestDate = Long.MIN_VALUE;
+        for (JsonNode f : data) {
+            long date = parseCfDate(f.path("fileDate").asText(""));
+            if (date > bestDate) { bestDate = date; best = f; }
+        }
+        if (best == null) return null;
+        String fileName = best.path("fileName").asText("");
+        long fileId = best.path("id").asLong();
+        if (fileName.isBlank() || fileId <= 0) return null;
+        List<String> urls = cfFileUrls(fileId, fileName, cfModId);
+        return new ModFileInfo(fileName, urls.get(0), "");
+    }
+
+    private static long parseCfDate(String s) {
+        try { return java.time.Instant.parse(s).toEpochMilli(); } catch (Exception e) { return 0; }
+    }
+
+    /** CurseForge 文件指纹：剔除空白字节后取 MurmurHash2（seed=1），与 CF 官方算法一致 */
+    public static long cfFingerprint(Path file) throws IOException {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        try (InputStream in = Files.newInputStream(file)) {
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                for (int i = 0; i < n; i++) {
+                    byte b = buf[i];
+                    if (b == 9 || b == 10 || b == 13 || b == 32) continue;
+                    bos.write(b);
+                }
+            }
+        }
+        byte[] data = bos.toByteArray();
+        int h = murmur2(data, data.length);
+        return h & 0xFFFFFFFFL;
+    }
+
+    private static int murmur2(byte[] data, int length) {
+        int m = 0x5bd1e995, r = 24, h = 1 ^ length;
+        int i = 0;
+        while (length - i >= 4) {
+            int k = (data[i] & 0xff) | ((data[i + 1] & 0xff) << 8)
+                    | ((data[i + 2] & 0xff) << 16) | ((data[i + 3] & 0xff) << 24);
+            k *= m; k ^= k >>> r; k *= m;
+            h *= m; h ^= k;
+            i += 4;
+        }
+        switch (length - i) {
+            case 3: h ^= (data[i + 2] & 0xff) << 16;
+            case 2: h ^= (data[i + 1] & 0xff) << 8;
+            case 1: h ^= (data[i] & 0xff); h *= m;
+            default: break;
+        }
+        h ^= h >>> 13; h *= m; h ^= h >>> 15;
+        return h;
     }
 
     /* ============ 版本复制 ============ */

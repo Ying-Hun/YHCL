@@ -224,6 +224,18 @@
   -fx-highlight-text-fill: #0b3a36;
 }
 .dark-box:focused { -fx-border-color: #0d9488; }
+/* 多行输入框（自定义下载链接等）：Modena 默认给内部 .scroll-pane/.content 铺白底直角，
+   会盖掉 .dark-box 的圆角、边框与半透明底 → 内层全部透明，外观与单行输入框统一 */
+.text-area.dark-box {
+  -fx-padding: 8 10;
+}
+.text-area.dark-box > .scroll-pane,
+.text-area.dark-box > .scroll-pane > .viewport,
+.text-area.dark-box .content {
+  -fx-background-color: transparent;
+  -fx-background-insets: 0;
+  -fx-background-radius: 0;
+}
 
 /* ---- 顶部全局搜索框（面包屑右侧空白处） ---- */
 .top-search {
@@ -669,9 +681,26 @@
 .custom-bg .toast-error { -fx-text-fill: #c0392b; }
 /* 卡片内文字分组：与裸底字分色（tx-card*） */
 .custom-bg .card .label, .custom-bg .mod-cell-card .label { -fx-text-fill: tx-card; }
+/* 单选/复选按钮的文字不是 .label 节点，单独跟随卡片玻璃字色 */
+.custom-bg .card .radio-button, .custom-bg .card .check-box { -fx-text-fill: tx-card; }
 .custom-bg .card .muted, .custom-bg .mod-cell-card .muted { -fx-text-fill: tx-card-muted; }
 .custom-bg .card .muted-2, .custom-bg .mod-cell-card .muted-2 { -fx-text-fill: tx-card-faint; }
 .custom-bg .card .accent-text, .custom-bg .mod-cell-card .accent-text { -fx-text-fill: tx-card-accent; }
+/* 列表行自带浅白底条（rgba(255,255,255,0.65)）→ 行内文字必须恒用深字 tx-solid*。
+   否则深色壁纸时上面 .card .label 的 tx-card 会翻成亮字，压在浅白底条上就是白底白字看不清。
+   选择器带 .list-cell 提权（4 层类），压过 .custom-bg .card .label（3 层类） */
+.custom-bg .list-cell .label,
+.custom-bg .card .list-cell .label,
+.custom-bg .mod-cell-card .list-cell .label { -fx-text-fill: tx-solid; }
+.custom-bg .list-cell .muted,
+.custom-bg .card .list-cell .muted,
+.custom-bg .mod-cell-card .list-cell .muted { -fx-text-fill: tx-solid-muted; }
+.custom-bg .list-cell .muted-2,
+.custom-bg .card .list-cell .muted-2,
+.custom-bg .mod-cell-card .list-cell .muted-2 { -fx-text-fill: tx-solid-faint; }
+.custom-bg .list-cell .accent-text,
+.custom-bg .card .list-cell .accent-text,
+.custom-bg .mod-cell-card .list-cell .accent-text { -fx-text-fill: tx-solid-strong; }
 /* 玻璃卡内控件透明（底条不存在）→ 文字随玻璃翻转，压过上面的浅底规则 */
 .custom-bg .card .dark-box, .custom-bg .mod-cell-card .dark-box {
   -fx-text-fill: tx;

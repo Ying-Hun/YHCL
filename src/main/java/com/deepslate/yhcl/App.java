@@ -79,6 +79,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayDeque;
@@ -271,6 +272,10 @@ public final class App extends Application {
     /* ---- Mods 页（二级界面） ---- */
     private ListView<MinecraftService.ModEntry> modList;
     private Label modDirLabel, modStatus;
+    /** 上次「检查更新」的结果与当时游戏版本：供「全部更新」使用 */
+    private List<MinecraftService.ModUpdate> lastModUpdates = List.of();
+    private String lastModMcVer = "", lastModLoader = "";
+    private Button modUpdAllBtn;
 
     /* ---- 截图（一级页面） ---- */
     private VBox shotsPage;
@@ -452,6 +457,8 @@ public final class App extends Application {
 
     /* ---- 联机（SakuraFrp）页 ---- */
     private VBox frpPage;
+    /** 「我的服务器」二级页（点服务器行进入，内容按服务器动态构建） */
+    private VBox srvDetailPage;
         private Label frpStatusLabel;
     private TextField frpAccessKeyField, frpTunnelInput;
     private PasswordField frpAccessKeyPw;
@@ -465,6 +472,31 @@ public final class App extends Application {
     private StackPane downloadHubContentHolder;   // 下载模块内 Tab 切换的内容容器
     private Pane detailReturnPage;                // 版本详情页「返回列表」的落点（下载模块 or 版本管理）
     private ToggleButton dlHubTabVers, dlHubTabMods;
+    /* ---- 自定义下载（任意直链，多线程分片 + 队列） ---- */
+    private ToggleButton dlHubTabCustom;
+    private VBox customDlPage;
+    private TextArea customUrlsArea;
+    private TextField customDirField;
+    /** 自定义下载目录（持久化到 config.json）：空 = 跟随 Windows「下载」文件夹 */
+    private String customDlDir = "";
+    private Button customStartBtn, customPauseBtn, customCancelBtn, customOpenBtn;
+    private ProgressBar customBar;
+    private Label customStatus, customHistoryLabel;
+    private VBox customTaskRows;
+    private Timeline customPoll;
+    private boolean dlQueueRunning, dlQueueStop;
+    private long customLastBytes, customLastMs;
+    private final List<DlTask> dlTasks = new ArrayList<>();
+
+    /** 自定义下载队列里的一个任务 */
+    private static final class DlTask {
+        final String url;
+        final String name;
+        String state = "等待";
+        String error = "";
+        Path path;
+        DlTask(String url, String name) { this.url = url; this.name = name; }
+    }
     private TextField modDlSearch;
     private ComboBox<String> modDlMcVersion, modDlLoader, modDlSort, modDlTargetVer;
     private ComboBox<String> modDlCat;   // 分类下拉（Modrinth/CurseForge 共通分类）
@@ -523,6 +555,11 @@ public final class App extends Application {
     private VBox verSelGroups;          // 版本分组卡片容器
     private double dragDX, dragDY;
     private Label appTitleLabel;        // 标题栏文字（含自定义信息，随设置刷新）
+    private ImageView appTitleImage;    // 标题栏图片（图片模式）
+    /** 启动器标题栏显示方式：none（无）/ default（默认）/ text（文本）/ image（图片） */
+    private String titleMode = "default";
+    private String titleText = "";      // 文本模式的标题文字（空 = 默认标题）
+    private String titleImage = "";     // 图片模式的图片路径
 
     /* ---- 下载监控：右下角悬浮球 + 下载详情页（二级界面） ---- */
     private StackPane downloadBall;
@@ -1042,6 +1079,12 @@ public final class App extends Application {
     private Pane buildTitleBar(Stage stage) {
         appTitleLabel = new Label("YHCL · Minecraft 启动器");
         appTitleLabel.getStyleClass().addAll("muted-2", "small");
+        appTitleImage = new ImageView();
+        appTitleImage.setFitHeight(20);
+        appTitleImage.setPreserveRatio(true);
+        appTitleImage.setSmooth(true);
+        appTitleImage.setVisible(false);
+        appTitleImage.setManaged(false);
         Region spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
         Button minBtn = new Button("—");
@@ -1050,7 +1093,7 @@ public final class App extends Application {
         Button closeBtn = new Button("✕");
         closeBtn.getStyleClass().addAll("win-btn", "win-close");
         closeBtn.setOnAction(e -> shutdownLauncher());
-        HBox bar = new HBox(6, appTitleLabel, spacer, minBtn, closeBtn);
+        HBox bar = new HBox(6, appTitleImage, appTitleLabel, spacer, minBtn, closeBtn);
         bar.setAlignment(Pos.CENTER_LEFT);
         bar.setPadding(new Insets(12, 14, 0, 20));
         // 拖动窗口（按住标题栏空白处）
@@ -1059,10 +1102,29 @@ public final class App extends Application {
             dragDY = stage.getY() - e.getScreenY();
         });
         bar.setOnMouseDragged(e -> {
-            stage.setX(e.getScreenX() + dragDX);
-            stage.setY(e.getScreenY() + dragDY);
+            // 限制在屏幕可视区内（排除任务栏）：窗口不能被拖出屏幕
+            javafx.geometry.Rectangle2D vb = visualBoundsOf(stage);
+            double nx = e.getScreenX() + dragDX;
+            double ny = e.getScreenY() + dragDY;
+            nx = Math.max(vb.getMinX(), Math.min(nx, vb.getMaxX() - stage.getWidth()));
+            ny = Math.max(vb.getMinY(), Math.min(ny, vb.getMaxY() - stage.getHeight()));
+            stage.setX(nx);
+            stage.setY(ny);
         });
+        refreshTitleText();   // 按已保存的标题栏模式初始化（无/默认/文本/图片）
         return bar;
+    }
+
+    /** 窗口所在屏幕的可视区域（已排除任务栏）：拉伸/恢复窗口尺寸时用，避免压住任务栏 */
+    private static javafx.geometry.Rectangle2D visualBoundsOf(Stage stage) {
+        double cx = stage.getX() + stage.getWidth() / 2;
+        double cy = stage.getY() + stage.getHeight() / 2;
+        for (javafx.stage.Screen s : javafx.stage.Screen.getScreens()) {
+            javafx.geometry.Rectangle2D b = s.getBounds();
+            if (cx >= b.getMinX() && cx < b.getMaxX() && cy >= b.getMinY() && cy < b.getMaxY())
+                return s.getVisualBounds();
+        }
+        return javafx.stage.Screen.getPrimary().getVisualBounds();
     }
 
     /** 无边框窗口边缘拖拽缩放：鼠标滑到四边/四角（8px 热区）变调整光标，按住拖动改窗口尺寸；拖完即存配置 */
@@ -1111,11 +1173,29 @@ public final class App extends Application {
             if (!resizing[0]) return;
             double dx = e.getScreenX() - press[0], dy = e.getScreenY() - press[1];
             int d = dir[0];
-            double nx = start[0], ny = start[1], nw = start[2], nh = start[3];
-            if ((d & 2) != 0) nw = Math.max(stage.getMinWidth(), start[2] + dx);
-            if ((d & 8) != 0) nh = Math.max(stage.getMinHeight(), start[3] + dy);
-            if ((d & 1) != 0) { nw = Math.max(stage.getMinWidth(), start[2] - dx); nx = start[0] + (start[2] - nw); }
-            if ((d & 4) != 0) { nh = Math.max(stage.getMinHeight(), start[3] - dy); ny = start[1] + (start[3] - nh); }
+            double minW = stage.getMinWidth(), minH = stage.getMinHeight();
+            // 右/下边界在拉伸时保持不动，只改尺寸；左/上拉伸的位置由「固定边 - 新尺寸」反推。
+            // 这样尺寸被最小尺寸或屏幕边界卡住时，窗口不会再整体平移（否则表现为「拖左边却在移动窗口」）
+            double right = start[0] + start[2], bottom = start[1] + start[3];
+            javafx.geometry.Rectangle2D vb = visualBoundsOf(stage);
+
+            double nw = start[2], nh = start[3];
+            if ((d & 2) != 0) nw = start[2] + dx;          // 右边
+            if ((d & 8) != 0) nh = start[3] + dy;          // 下边
+            if ((d & 1) != 0) nw = start[2] - dx;          // 左边
+            if ((d & 4) != 0) nh = start[3] - dy;          // 上边
+
+            // 不能越过屏幕可视区：左/上最多拉到屏幕边界，右/下最多到任务栏前
+            if ((d & 1) != 0) nw = Math.min(nw, right - vb.getMinX());
+            if ((d & 4) != 0) nh = Math.min(nh, bottom - vb.getMinY());
+            if ((d & 2) != 0) nw = Math.min(nw, vb.getMaxX() - start[0]);
+            if ((d & 8) != 0) nh = Math.min(nh, vb.getMaxY() - start[1]);
+
+            nw = Math.max(minW, nw);
+            nh = Math.max(minH, nh);
+
+            double nx = (d & 1) != 0 ? right - nw : start[0];
+            double ny = (d & 4) != 0 ? bottom - nh : start[1];
             stage.setX(nx); stage.setY(ny);
             stage.setWidth(nw); stage.setHeight(nh);
             e.consume();
@@ -1123,18 +1203,110 @@ public final class App extends Application {
         scene.addEventFilter(MouseEvent.MOUSE_RELEASED, e -> {
             if (resizing[0]) {
                 resizing[0] = false;
-                saveConfig();   // 拖完即存，下次启动恢复该尺寸
+                syncWindowSizeBox();   // 手拉后「窗口大小」显示自定义（与预设一致则显示预设）
+                saveConfig();          // 拖完即存，下次启动恢复该尺寸
                 e.consume();
             }
         });
     }
 
-    /** 刷新启动器标题：标题栏文字与窗口标题都带上「自定义信息」 */
+    /** 刷新启动器标题：按「标题栏」设置显示 无 / 默认 / 文本 / 图片 */
     private void refreshTitleText() {
         String base = "YHCL · Minecraft 启动器";
-        String text = (customInfo == null || customInfo.isBlank()) ? base : base + " · " + customInfo.trim();
-        if (appTitleLabel != null) appTitleLabel.setText(text);
-        if (mainStage != null) mainStage.setTitle(text);
+        String mode = titleMode == null || titleMode.isBlank() ? "default" : titleMode;
+        Image img = "image".equals(mode) ? loadTitleImage() : null;
+        boolean showImage = img != null;
+
+        String text;
+        if ("none".equals(mode) || showImage) text = "";
+        else if ("text".equals(mode)) text = (titleText == null || titleText.isBlank()) ? base : titleText.trim();
+        else text = base;
+
+        if (appTitleLabel != null) {
+            appTitleLabel.setText(text);
+            appTitleLabel.setVisible(!text.isBlank());
+            appTitleLabel.setManaged(!text.isBlank());
+        }
+        if (appTitleImage != null) {
+            appTitleImage.setImage(showImage ? img : null);
+            appTitleImage.setVisible(showImage);
+            appTitleImage.setManaged(showImage);
+        }
+        if (mainStage != null) mainStage.setTitle(text.isBlank() ? base : text);
+    }
+
+    /** 图片模式读取标题图片；路径无效或读取失败返回 null（回落到默认文字） */
+    private Image loadTitleImage() {
+        if (titleImage == null || titleImage.isBlank()) return null;
+        try {
+            Image img = new Image(Path.of(titleImage).toUri().toString());
+            return img.isError() ? null : img;
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    /** 「清除图片」按钮：取消标题栏图片选择，标题栏回落为默认文字 */
+    private Button makeClearTitleImageBtn(ImageView preview, Label note) {
+        Button clear = new Button("清除图片");
+        clear.getStyleClass().add("ghost-btn");
+        clear.setOnAction(e -> {
+            titleImage = "";
+            if (preview != null) preview.setImage(null);
+            if (note != null) note.setText("未选择（显示默认文字）");
+            clear.setVisible(false);
+            clear.setManaged(false);
+            saveConfig();
+            refreshTitleText();
+        });
+        return clear;
+    }
+
+    /** 应用「窗口大小」到启动器主窗口（默认 1024x700；具体分辨率按可视区收缩，不越过任务栏） */
+    private void applyLauncherWindowSize(String v) {
+        if (mainStage == null || v == null) return;
+        int w = 1024, h = 700;
+        if (!"default".equalsIgnoreCase(v) && !"自定义".equals(v)) {
+            int xi = v.toLowerCase().indexOf('x');
+            if (xi <= 0) return;
+            try {
+                w = Integer.parseInt(v.substring(0, xi).trim());
+                h = Integer.parseInt(v.substring(xi + 1).trim());
+            } catch (NumberFormatException ex) {
+                return;
+            }
+        }
+        javafx.geometry.Rectangle2D vb = visualBoundsOf(mainStage);
+        mainStage.setWidth(Math.max(980, Math.min(w, vb.getWidth())));
+        mainStage.setHeight(Math.max(660, Math.min(h, vb.getHeight())));
+    }
+
+    /** 手拉窗口后同步「窗口大小」：匹配预设则选中预设并移除「自定义」，否则临时加入并选中「自定义」 */
+    private void syncWindowSizeBox() {
+        if (sizeBox == null || mainStage == null) return;
+        int w = (int) Math.round(mainStage.getWidth());
+        int h = (int) Math.round(mainStage.getHeight());
+        String hit = null;
+        if (w == 1024 && h == 700) hit = "默认";
+        else {
+            for (String it : new String[]{"1600x900", "1920x1080", "2560x1440"}) {
+                int xi = it.indexOf('x');
+                if (w == Integer.parseInt(it.substring(0, xi))
+                        && h == Integer.parseInt(it.substring(xi + 1))) {
+                    hit = it;
+                    break;
+                }
+            }
+        }
+        if (hit != null) {
+            windowSize = "默认".equals(hit) ? "default" : hit;
+            sizeBox.getItems().remove("自定义");
+            sizeBox.setValue(hit);
+        } else {
+            windowSize = "自定义";
+            if (!sizeBox.getItems().contains("自定义")) sizeBox.getItems().add("自定义");
+            sizeBox.setValue("自定义");
+        }
     }
 
     /* ==================== 离线皮肤：自定义皮肤导入 / 预览 ==================== */
@@ -3371,7 +3543,42 @@ public final class App extends Application {
 
     /** 内置更新日志（新版本在顶部追加；与 Launcher.VERSION 对齐） */
     private static final String CHANGELOG = """
-            v0.1.12beta（当前）
+            v0.1.16beta（当前）
+            · 新增：Mod 列表支持批量更新与逐个启停（复选框即时生效）
+            · 新增：自定义下载支持批量链接、下载队列、暂停继续与历史记录
+            · 新增：设置页「标题栏」（无 / 默认 / 文本 / 图片，图片可清除）
+            · 新增：联机「我的服务器」可记忆服务器并绑定版本，点进二级页直接启动进入服务器
+            · 新增：模组体检以 Fabric API 为首要检测项（缺失或版本不符直接提示并跳过其余检查）
+            · 新增：Mod 更新检查支持 CurseForge，并大幅缩短检查耗时
+            · 优化：自定义下载默认使用 Windows「下载」文件夹并记住上次选择的目录
+            · 优化：大文件分片临时文件移入隐藏目录，下载结束自动清理
+            · 优化：设置页「窗口大小」真正调整启动器窗口，手拉窗口后显示「自定义」
+            · 优化：窗口拉伸与拖动限制在屏幕可视区内，不会遮挡任务栏或被拖出屏幕
+            · 修复：背景图下列表文字对比度过低看不清
+            · 修复：多行链接输入框样式与其他输入框不一致
+
+            v0.1.15beta
+            · 新增：下载模块「自定义下载」，粘贴直链即可用 YHCL 多线程下载（分片并发 / 暂停继续 / 进度同步悬浮球）
+            · 新增：设置页「缓存清理」（删除运行日志与扫描缓存，不动 cache 目录、存档、Mod 和设置）
+            · 新增：设置页「问题反馈」（一键打开 GitHub / Gitee issue，自动附带版本、系统、Java 与最近日志）
+            · 优化：外壳诊断日志合并进 yhcl.log（[stub] 前缀），不再单独生成 stub.log
+            · 优化：任务管理器里的进程显示为 YHCL（内置运行时 exe 写入图标与版本信息）
+
+            v0.1.14beta
+            · 修复：没有 Java 环境变量的电脑上启动器闪退、不弹窗（where java 的提示文字被误当路径）
+            · 新增：外壳启动日志与失败弹窗（解压失败 / 找不到 Java / 启动后立即退出都会提示并记录）
+
+            v0.1.13beta
+            · 新增：内置精简 Java 21 运行时，启动器不再依赖系统 Java
+            · 新增：Mod 下载前置资源（显示在对应版本分组内，Fabric API 不作为前置出现）
+            · 新增：背景图自适应方式（智能 / 居中 / 适应 / 拉伸 / 平铺 / 四角）
+            · 新增：Java 缺失弹窗支持下载进度与暂停，「确定」直接进入启动器
+            · 修复：无 Java 时启动器进不去、Java 扫描遗漏 .minecraft\\runtime 等目录
+            · 修复：下载模块标签与实际页面不同步、Mod 详情「返回」不回上一页
+            · 修复：Java 提示窗四周黑边、exe 文件版本显示 0.0.0.0
+            · 移除：直连联机功能
+
+            v0.1.12beta
             · 新增：设置页「更新提示」模式（有新版本自动下载 / 显示提示 / 仅重大漏洞更新 / 关闭更新提示）
             · 新增：关闭更新提示前弹出红色警告确认，避免误关后收不到修复
             · 新增：没有可用 Java 时启动器可一键下载便携 JRE 21 并直接进入，不再被挡在门外
@@ -4242,6 +4449,7 @@ public final class App extends Application {
         if (p == skinPage) return "skin";
         if (p == frpPage) return "frp";
         if (p == frpHubPage) return "frphub";
+        if (p == srvDetailPage) return "frphub";   // 服务器二级页是动态内容，重建后回联机总览
         if (p == terraPage) return "terra";
         if (p == voxPage) return "vox";
         if (p == downloadPage) return "dl";
@@ -4333,7 +4541,7 @@ public final class App extends Application {
         else if (page == shotsPage) b = railShots;
         else if (page == skinPage) b = railSkin;
         else if (page == frpHubPage || page == frpPage
-                || page == terraPage || page == voxPage) b = railFrp;
+                || page == terraPage || page == voxPage || page == srvDetailPage) b = railFrp;
         else if (page == settingsPage) b = railSett;
         else if (page == logsPage) b = railLogs;
         else b = railHome;   // 首页、版本选择、版本设置等
@@ -5604,11 +5812,23 @@ public final class App extends Application {
     private static final class JarMeta {
         String id = "", version = "", loader = "";
         final java.util.Set<String> requires = new java.util.LinkedHashSet<>();
+        /** jar-in-jar 内嵌的 mod id（视为已提供，不算缺失） */
+        final java.util.Set<String> provides = new java.util.LinkedHashSet<>();
     }
 
     /** 游戏/加载器自身，不算前置依赖 */
     private static final java.util.Set<String> SKIP_DEPS = java.util.Set.of(
             "minecraft", "java", "fabricloader", "forge", "neoforge", "quilt_loader");
+
+    /** Fabric API / 加载器提供的依赖（不是独立 jar，不应报缺失） */
+    private static boolean isPlatformDep(String id) {
+        if (id == null) return true;
+        String s = id.toLowerCase(Locale.ROOT);
+        if (SKIP_DEPS.contains(s)) return true;
+        return s.equals("fabric") || s.equals("fabric-api") || s.equals("fabric_api")
+                || s.startsWith("fabric-") || s.startsWith("fabric_")
+                || s.startsWith("quilted_") || s.startsWith("quilt_base");
+    }
 
     private void onModCheck() {
         Path dir = effectiveModsDir();
@@ -5632,6 +5852,7 @@ public final class App extends Application {
         String verLoader = verId == null ? "" : mc.getVersionLoader(verId);
         Map<String, JarMeta> byId = new LinkedHashMap<>();
         Map<String, String> idToFile = new LinkedHashMap<>();
+        java.util.Set<String> provided = new java.util.LinkedHashSet<>();
         List<String> dup = new ArrayList<>();
         List<String> mismatch = new ArrayList<>();
         List<String> missing = new ArrayList<>();
@@ -5646,6 +5867,8 @@ public final class App extends Application {
                 continue;
             }
             if (jm == null) { unknown.add(m.fileName()); continue; }
+            provided.add(jm.id);
+            provided.addAll(jm.provides);
             JarMeta prev = byId.get(jm.id);
             if (prev == null) {
                 byId.put(jm.id, jm);
@@ -5657,9 +5880,36 @@ public final class App extends Application {
             if (!verLoader.isBlank() && !jm.loader.isBlank() && !loaderMatches(verLoader, jm.loader))
                 mismatch.add(m.fileName() + " 是 " + jm.loader + " 模组，当前版本加载器是 " + verLoader);
         }
+        // Fabric / Quilt 版本：Fabric API 是首要前置，缺失或版本不符时其余检查全无意义，直接停止
+        boolean fabricLike = verLoader.equalsIgnoreCase("fabric") || verLoader.equalsIgnoreCase("quilt");
+        if (fabricLike) {
+            String mcVer = mcVersionOf(verId);
+            if (mcVer.isBlank() && verId != null) mcVer = mcVersionOf(mc.getMcVersion(verId));
+            JarMeta api = byId.get("fabric-api");
+            if (api == null) api = byId.get("fabric");
+            String apiFile = api == null ? null : idToFile.get(api.id);
+            if (api == null || !fabricApiMatches(api, apiFile, mcVer)) {
+                StringBuilder sb = new StringBuilder();
+                sb.append("目录：").append(dir).append('\n');
+                sb.append("版本：").append(verId == null ? "-" : verId)
+                        .append("（").append(verLoader).append("）\n");
+                sb.append("共 ").append(mods.size()).append(" 个文件\n\n");
+                sb.append("【未安装 Fabric API】\n");
+                if (api == null) {
+                    sb.append("  · mods 里没有 fabric-api，Fabric 版本必须安装 Fabric API。\n");
+                } else {
+                    sb.append("  · 找到 ").append(apiFile).append("（").append(api.version)
+                            .append("），与当前游戏版本 ").append(mcVer).append(" 不匹配。\n");
+                }
+                sb.append("  · 已跳过其余检查：Fabric API 缺失/不匹配时其它依赖会被大量误报，")
+                        .append("请先安装与 ").append(mcVer).append(" 匹配的 Fabric API 后再体检。\n");
+                return sb.toString();
+            }
+        }
         for (JarMeta jm : byId.values()) {
             for (String dep : jm.requires) {
-                if (!byId.containsKey(dep)) missing.add(idToFile.get(jm.id) + " 需要 " + dep + "（未找到）");
+                if (!byId.containsKey(dep) && !provided.contains(dep) && !isPlatformDep(dep))
+                    missing.add(idToFile.get(jm.id) + " 需要 " + dep + "（未找到）");
             }
         }
         StringBuilder sb = new StringBuilder();
@@ -5709,9 +5959,10 @@ public final class App extends Application {
                     var it = deps.fieldNames();
                     while (it.hasNext()) {
                         String k = it.next();
-                        if (!SKIP_DEPS.contains(k)) jm.requires.add(k);
+                        if (!isPlatformDep(k)) jm.requires.add(k);
                     }
                 }
+                collectNestedProvides(zf, jm.provides);
                 return jm.id.isBlank() ? null : jm;
             }
             var ne = zf.getEntry("META-INF/neoforge.mods.toml");
@@ -5731,10 +5982,45 @@ public final class App extends Application {
                     else if (jm.version.isBlank() && line.startsWith("version")) jm.version = tomlValue(line);
                 } else if (section.startsWith("[[dependencies.") && line.startsWith("modId")) {
                     String dep = tomlValue(line);
-                    if (!dep.isBlank() && !SKIP_DEPS.contains(dep)) jm.requires.add(dep);
+                    if (!dep.isBlank() && !isPlatformDep(dep)) jm.requires.add(dep);
                 }
             }
+            collectNestedProvides(zf, jm.provides);
             return jm.id.isBlank() ? null : jm;
+        }
+    }
+
+    /** 读取 jar-in-jar（META-INF/jars/*.jar）里的 mod id，作为「已提供」依赖 */
+    private void collectNestedProvides(java.util.zip.ZipFile zf, java.util.Set<String> out) {
+        var en = zf.entries();
+        while (en.hasMoreElements()) {
+            var e = en.nextElement();
+            String name = e.getName();
+            if (!name.startsWith("META-INF/jars/") || !name.toLowerCase(Locale.ROOT).endsWith(".jar")) continue;
+            try (var zis = new java.util.zip.ZipInputStream(zf.getInputStream(e))) {
+                java.util.zip.ZipEntry ze;
+                while ((ze = zis.getNextEntry()) != null) {
+                    if ("fabric.mod.json".equals(ze.getName())) {
+                        var root = mapper.readTree(zis.readAllBytes());
+                        String id = root.path("id").asText("");
+                        if (!id.isBlank()) out.add(id);
+                        break;
+                    }
+                    if ("META-INF/mods.toml".equals(ze.getName())
+                            || "META-INF/neoforge.mods.toml".equals(ze.getName())) {
+                        String toml = new String(zis.readAllBytes(), StandardCharsets.UTF_8);
+                        for (String raw : toml.split("\\R")) {
+                            String line = raw.trim();
+                            if (line.startsWith("modId")) {
+                                String id = tomlValue(line);
+                                if (!id.isBlank()) out.add(id);
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+            } catch (Exception ignored) { }
         }
     }
 
@@ -5748,6 +6034,22 @@ public final class App extends Application {
         String j = jarLoader.toLowerCase(Locale.ROOT);
         if (v.equals(j)) return true;
         return v.equals("quilt") && j.equals("fabric");   // Quilt 兼容 Fabric 模组
+    }
+
+    /** 从版本 id / 版本名里取实际 MC 版本（如 1.21.11-Fabric 0.19.3 → 1.21.11） */
+    private static String mcVersionOf(String s) {
+        if (s == null) return "";
+        var m = java.util.regex.Pattern.compile("(\\d+\\.\\d+(?:\\.\\d+)?)").matcher(s);
+        return m.find() ? m.group(1) : "";
+    }
+
+    /** fabric-api 是否匹配当前游戏版本：版本号或文件名里带 +&lt;mc版本&gt; / mc&lt;mc版本&gt; */
+    private static boolean fabricApiMatches(JarMeta api, String fileName, String mcVer) {
+        if (mcVer == null || mcVer.isBlank()) return true;
+        String v = mcVer.toLowerCase(Locale.ROOT);
+        String hay = ((api.version == null ? "" : api.version) + " "
+                + (fileName == null ? "" : fileName)).toLowerCase(Locale.ROOT);
+        return hay.contains("+" + v) || hay.contains("mc" + v) || hay.contains("-" + v);
     }
 
     /** 体检报告弹窗（只读文本 + 关闭） */
@@ -5988,15 +6290,24 @@ public final class App extends Application {
         }
         if (jars.isEmpty()) { showToast("mods 文件夹里没有 Mod", true); return; }
         modStatus.setWrapText(true);
-        modStatus.setText("正在检查 " + jars.size() + " 个 Mod 的更新…（Modrinth 哈希比对，视网络约几秒）");
+        modStatus.setText("正在检查 " + jars.size() + " 个 Mod 的更新…（Modrinth + CurseForge 比对，视网络约几秒）");
         String id = currentVersionId();
-        String mcVer = "";
-        try { if (id != null) mcVer = mc.getMcVersion(id); } catch (Exception ignored) { }
-        final String ver = mcVer == null ? "" : mcVer;
+        String mcVer;
+        try { mcVer = id == null ? "" : mc.getMcVersion(id); } catch (Exception ignored) { mcVer = ""; }
+        mcVer = mcVersionOf(mcVer);
+        if (mcVer.isBlank()) mcVer = mcVersionOf(id);
+        final String ver = mcVer;
+        String loader;
+        try { loader = id == null ? "" : mc.getVersionLoader(id); } catch (Exception ignored) { loader = ""; }
+        final String ldr = loader == null ? "" : loader;
         pool.submit(() -> {
             try {
-                List<MinecraftService.ModUpdate> ups = mc.checkModUpdates(jars, ver);
+                List<MinecraftService.ModUpdate> ups = mc.checkModUpdates(jars, ver, ldr);
                 Platform.runLater(() -> {
+                    lastModUpdates = ups;
+                    lastModMcVer = ver;
+                    lastModLoader = ldr;
+                    if (modUpdAllBtn != null) modUpdAllBtn.setDisable(ups.isEmpty());
                     if (ups.isEmpty()) {
                         modStatus.setText("已检查 " + jars.size() + " 个 Mod：没有可更新项（全部最新，或不在 Modrinth）");
                         return;
@@ -6012,6 +6323,58 @@ public final class App extends Application {
             } catch (Exception ex) {
                 Platform.runLater(() -> modStatus.setText("检查更新失败：" + ex.getMessage()));
             }
+        });
+    }
+
+    /** 全部更新：按上次检查结果逐个下载新版本、删除旧文件（失败跳过，不中断其余） */
+    private void onModUpdateAll() {
+        if (lastModUpdates.isEmpty()) { showToast("请先点「检查更新」", true); return; }
+        if (!confirmWarning("将下载并替换 " + lastModUpdates.size() + " 个 Mod 的新版本，旧文件会被删除。\n"
+                + "请确认新版本与当前游戏版本兼容（检查结果已按当前版本过滤）。\n是否继续？")) return;
+        Path dir;
+        try {
+            dir = effectiveModsDir();
+            Files.createDirectories(dir);
+        } catch (Exception ex) {
+            showToast("读取 mods 目录失败：" + ex.getMessage(), true);
+            return;
+        }
+        List<MinecraftService.ModUpdate> list = new ArrayList<>(lastModUpdates);
+        String ver = lastModMcVer;
+        final String ldr = lastModLoader;
+        modUpdAllBtn.setDisable(true);
+        modStatus.setText("开始批量更新 " + list.size() + " 个 Mod…");
+        mc.monitor.begin("Mod 批量更新");
+        pool.submit(() -> {
+            int ok = 0, fail = 0;
+            for (int i = 0; i < list.size(); i++) {
+                MinecraftService.ModUpdate u = list.get(i);
+                if (mc.monitor.cancelRequested()) break;
+                int idx = i + 1;
+                Platform.runLater(() -> modStatus.setText("正在更新 " + idx + "/" + list.size() + "：" + u.fileName()));
+                try {
+                    String pid = u.projectId() == null ? "" : u.projectId();
+                    MinecraftService.ModFileInfo fi = pid.startsWith("cf:")
+                            ? mc.latestCfModFile(pid.substring(3), ver, ldr)
+                            : mc.latestModFile(pid, ver, ldr);
+                    if (fi == null || fi.url().isBlank()) { fail++; continue; }
+                    mc.downloadCustom(fi.url(), dir, fi.fileName());
+                    try { Files.deleteIfExists(dir.resolve(u.fileName())); } catch (Exception ignored) { }
+                    ok++;
+                } catch (Exception ex) {
+                    fail++;
+                }
+            }
+            mc.monitor.finishOk();
+            int okF = ok, failF = fail;
+            boolean canceled = mc.monitor.cancelRequested();
+            Platform.runLater(() -> {
+                modUpdAllBtn.setDisable(list.isEmpty());
+                modStatus.setText("批量更新结束：成功 " + okF + "，失败 " + failF
+                        + (canceled ? "（已取消）" : "") + "。建议重启游戏验证。");
+                showToast("Mod 更新完成：成功 " + okF + " / 失败 " + failF, failF > 0);
+                refreshMods();
+            });
         });
     }
 
@@ -6155,6 +6518,7 @@ public final class App extends Application {
         dlHubTabRes = chipBtn("材质包", tabG, false);
         dlHubTabData = chipBtn("数据包", tabG, false);
         dlHubTabFav = chipBtn("收藏", tabG, false);
+        dlHubTabCustom = chipBtn("自定义下载", tabG, false);
         dlHubTabVers.setOnAction(e -> switchDownloadHubTab("versions"));
         dlHubTabMods.setOnAction(e -> switchDownloadHubTab("mods"));
         dlHubTabPack.setOnAction(e -> switchDownloadHubTab("modpack"));
@@ -6162,9 +6526,10 @@ public final class App extends Application {
         dlHubTabRes.setOnAction(e -> switchDownloadHubTab("resourcepack"));
         dlHubTabData.setOnAction(e -> switchDownloadHubTab("datapack"));
         dlHubTabFav.setOnAction(e -> switchDownloadHubTab("favorites"));
+        dlHubTabCustom.setOnAction(e -> switchDownloadHubTab("custom"));
 
         HBox tabs = new HBox(10, dlHubTabVers, dlHubTabMods, dlHubTabPack, dlHubTabShader, dlHubTabRes,
-                dlHubTabData, dlHubTabFav);
+                dlHubTabData, dlHubTabFav, dlHubTabCustom);
         tabs.setAlignment(Pos.CENTER_LEFT);
 
         // 内容容器（StackPane：哪个子页 Tab 被选中就显示哪个）
@@ -6191,6 +6556,14 @@ public final class App extends Application {
             animateIn(favPage);
             setCrumb("下载 / 收藏");
             refreshFavPage();
+            syncMcLoading();
+            return;
+        }
+        if ("custom".equals(which)) {
+            if (customDlPage == null) customDlPage = buildCustomDlPage();
+            downloadHubContentHolder.getChildren().setAll(customDlPage);
+            animateIn(customDlPage);
+            setCrumb("下载 / 自定义下载");
             syncMcLoading();
             return;
         }
@@ -6229,6 +6602,7 @@ public final class App extends Application {
             case "resourcepack" -> dlHubTabRes;
             case "datapack" -> dlHubTabData;
             case "favorites" -> dlHubTabFav;
+            case "custom" -> dlHubTabCustom;
             default -> dlHubTabVers;
         };
         selectToggle(b);
@@ -6242,6 +6616,7 @@ public final class App extends Application {
         if (cur == versionsPage) b = dlHubTabVers;
         else if (cur == modDlPage) b = dlHubTabMods;
         else if (favPage != null && cur == favPage) b = dlHubTabFav;
+        else if (customDlPage != null && cur == customDlPage) b = dlHubTabCustom;
         else if (packModpack != null && cur == packModpack.page) b = dlHubTabPack;
         else if (packShader != null && cur == packShader.page) b = dlHubTabShader;
         else if (packRes != null && cur == packRes.page) b = dlHubTabRes;
@@ -6255,6 +6630,300 @@ public final class App extends Application {
         if (b != null && b.getToggleGroup() != null
                 && b.getToggleGroup().getSelectedToggle() != b) {
             b.setSelected(true);
+        }
+    }
+
+    /* ==================== 自定义下载（把 YHCL 当多线程下载器） ==================== */
+
+    /** 自定义下载目录：用户上次保存的自定义目录优先，否则 Windows 的「下载」文件夹 */
+    private Path customDownloadDir() {
+        String t = customDlDir == null ? "" : customDlDir.trim();
+        if (!t.isEmpty()) {
+            try {
+                Path p = Path.of(t);
+                Path root = p.getRoot();
+                // 盘符已不存在（U 盘/移动硬盘拔掉）时回落到默认目录，别把下载卡死在无效路径
+                if (root == null || Files.exists(root)) return p;
+            } catch (Exception ignored) { }
+        }
+        return windowsDownloadsDir();
+    }
+
+    /** Windows「下载」文件夹：优先 OneDrive 重定向后的目录，其次 %USERPROFILE%\Downloads */
+    private static Path windowsDownloadsDir() {
+        String oneDrive = System.getenv("OneDrive");
+        if (oneDrive != null && !oneDrive.isBlank()) {
+            Path od = Path.of(oneDrive, "Downloads");
+            if (Files.isDirectory(od)) return od;
+        }
+        Path home = Path.of(System.getProperty("user.home", "."));
+        Path dl = home.resolve("Downloads");
+        if (Files.isDirectory(dl)) return dl;
+        try { Files.createDirectories(dl); } catch (Exception ignored) { }
+        return home;
+    }
+
+    /** 记住用户修改后的下载目录（回车/失焦/开始下载时写入配置，下次作为默认值） */
+    private void saveCustomDir() {
+        if (customDirField == null) return;
+        String t = customDirField.getText() == null ? "" : customDirField.getText().trim();
+        if (t.equals(customDlDir)) return;
+        customDlDir = t;
+        saveConfig();
+    }
+
+    private VBox buildCustomDlPage() {
+        Label title = new Label("自定义下载");
+        title.getStyleClass().add("h2");
+        Label tip = new Label("粘贴文件直链，用 YHCL 多线程下载。大文件自动分片并发（并发数取设置页的「最大线程数」），"
+                + "支持暂停 / 继续 / 取消，进度也会同步到右下角下载悬浮球。");
+        tip.getStyleClass().addAll("muted", "small");
+        tip.setWrapText(true);
+
+        customUrlsArea = new TextArea();
+        customUrlsArea.setPromptText("每行一个文件直链，可一次粘贴多条，按顺序排队下载\n"
+                + "例如：https://example.com/a.zip");
+        customUrlsArea.getStyleClass().add("dark-box");
+        customUrlsArea.setPrefRowCount(4);
+        customUrlsArea.setWrapText(false);
+
+        customDirField = new TextField(customDownloadDir().toString());
+        customDirField.getStyleClass().add("dark-box");
+        HBox.setHgrow(customDirField, Priority.ALWAYS);
+        customDirField.setOnAction(e -> saveCustomDir());   // 回车即记住
+        customDirField.focusedProperty().addListener((o, ov, nv) -> { if (!nv) saveCustomDir(); });
+        Button pickDir = new Button("选择目录");
+        pickDir.getStyleClass().add("ghost-btn");
+        pickDir.setOnAction(e -> {
+            DirectoryChooser dc = new DirectoryChooser();
+            try {
+                File d = new File(customDirField.getText());
+                if (d.isDirectory()) dc.setInitialDirectory(d);
+            } catch (Exception ignored) { }
+            File sel = dc.showDialog(customDirField.getScene() == null
+                    ? null : customDirField.getScene().getWindow());
+            if (sel != null) { customDirField.setText(sel.getAbsolutePath()); saveCustomDir(); }
+        });
+        HBox dirRow = new HBox(10, customDirField, pickDir);
+        dirRow.setAlignment(Pos.CENTER_LEFT);
+
+        customStartBtn = new Button("开始下载");
+        customStartBtn.getStyleClass().add("accent-btn");
+        customStartBtn.setOnAction(e -> startCustomDownload());
+        customPauseBtn = new Button("暂停");
+        customPauseBtn.getStyleClass().add("ghost-btn");
+        customPauseBtn.setDisable(true);
+        customPauseBtn.setOnAction(e -> {
+            if (!mc.monitor.running()) return;
+            boolean paused = mc.monitor.togglePause();
+            customPauseBtn.setText(paused ? "继续" : "暂停");
+        });
+        customCancelBtn = new Button("取消全部");
+        customCancelBtn.getStyleClass().add("ghost-btn");
+        customCancelBtn.setDisable(true);
+        customCancelBtn.setOnAction(e -> {
+            dlQueueStop = true;
+            mc.monitor.cancel();
+        });
+        customOpenBtn = new Button("打开所在文件夹");
+        customOpenBtn.getStyleClass().add("ghost-btn");
+        customOpenBtn.setDisable(true);
+        HBox btns = new HBox(10, customStartBtn, customPauseBtn, customCancelBtn, customOpenBtn);
+        btns.setAlignment(Pos.CENTER_LEFT);
+
+        customBar = new ProgressBar(0);
+        customBar.setMaxWidth(Double.MAX_VALUE);
+        customStatus = new Label("输入链接后点「开始下载」");
+        customStatus.getStyleClass().addAll("muted", "small");
+
+        Label tasksTitle = new Label("下载任务");
+        tasksTitle.getStyleClass().add("bold");
+        customTaskRows = new VBox(6);
+        customHistoryLabel = new Label(historyText());
+        customHistoryLabel.getStyleClass().addAll("muted", "small");
+        customHistoryLabel.setWrapText(true);
+
+        VBox card = new VBox(12, tip, customUrlsArea, dirRow, btns, customBar, customStatus,
+                tasksTitle, customTaskRows, customHistoryLabel);
+        card.getStyleClass().add("card");
+        VBox page = new VBox(16, title, card);
+        page.setPadding(new Insets(4, 0, 0, 0));
+        return page;
+    }
+
+    private void startCustomDownload() {
+        if (dlQueueRunning) { showToast("下载队列正在运行中", true); return; }
+        List<String> urls = new ArrayList<>();
+        for (String line : customUrlsArea.getText().split("\\R")) {
+            String u = line.trim();
+            if (u.isEmpty()) continue;
+            if (!u.startsWith("http://") && !u.startsWith("https://")) {
+                showToast("链接必须以 http/https 开头：" + u, true);
+                return;
+            }
+            urls.add(u);
+        }
+        if (urls.isEmpty()) { showToast("请先粘贴下载链接", true); return; }
+        Path dir;
+        try {
+            String txt = customDirField.getText() == null ? "" : customDirField.getText().trim();
+            dir = txt.isEmpty() ? customDownloadDir() : Path.of(txt);
+        } catch (Exception ex) {
+            showToast("保存目录无效", true);
+            return;
+        }
+        saveCustomDir();   // 本次生效的目录同时记为下次默认
+        dlTasks.clear();
+        for (String u : urls) dlTasks.add(new DlTask(u, MinecraftService.fileNameFromUrl(u)));
+        dlQueueStop = false;
+        dlQueueRunning = true;
+        customStartBtn.setDisable(true);
+        customPauseBtn.setDisable(false);
+        customPauseBtn.setText("暂停");
+        customCancelBtn.setDisable(false);
+        customOpenBtn.setDisable(true);
+        customOpenBtn.setOnAction(e -> openFolder(dir));
+        rebuildCustomTaskRows();
+        runNextCustomTask(dir);
+    }
+
+    /** 取队列里下一个「等待」任务执行；没有则收尾 */
+    private void runNextCustomTask(Path dir) {
+        DlTask next = null;
+        for (DlTask t : dlTasks) if ("等待".equals(t.state)) { next = t; break; }
+        if (next == null || dlQueueStop) { finishCustomQueue(); return; }
+        DlTask task = next;
+        task.state = "下载中";
+        rebuildCustomTaskRows();
+        mc.monitor.begin("自定义下载");
+        customLastBytes = 0;
+        customLastMs = System.currentTimeMillis();
+        customBar.setProgress(ProgressBar.INDETERMINATE_PROGRESS);
+        customStatus.setText("正在连接：" + task.name);
+        startCustomPoll();
+        pool.submit(() -> {
+            boolean canceled = false;
+            try {
+                Path out = mc.downloadCustom(task.url, dir, task.name);
+                mc.monitor.finishOk();
+                task.state = "完成";
+                task.path = out;
+                recordDownloadHistory(out);
+            } catch (Exception ex) {
+                canceled = mc.monitor.cancelRequested();
+                mc.monitor.finishFail(canceled ? "已取消" : ex.getMessage());
+                task.state = canceled ? "已取消" : "失败";
+                if (!canceled) task.error = ex.getMessage() == null ? "未知错误" : ex.getMessage();
+            }
+            boolean cn = canceled;
+            Platform.runLater(() -> {
+                stopCustomPoll();
+                if (cn) dlQueueStop = true;
+                rebuildCustomTaskRows();
+                runNextCustomTask(dir);
+            });
+        });
+    }
+
+    /** 队列收尾：恢复按钮状态并汇总结果 */
+    private void finishCustomQueue() {
+        dlQueueRunning = false;
+        customBar.setProgress(0);
+        customStartBtn.setDisable(false);
+        customPauseBtn.setDisable(true);
+        customCancelBtn.setDisable(true);
+        customOpenBtn.setDisable(false);
+        int ok = 0, fail = 0;
+        for (DlTask t : dlTasks) {
+            if ("完成".equals(t.state)) ok++;
+            else if ("失败".equals(t.state)) fail++;
+        }
+        customStatus.setText("队列结束：完成 " + ok + "，失败 " + fail);
+        customHistoryLabel.setText(historyText());
+        showToast("下载队列结束：完成 " + ok + " / 失败 " + fail, fail > 0);
+    }
+
+    private void rebuildCustomTaskRows() {
+        if (customTaskRows == null) return;
+        customTaskRows.getChildren().clear();
+        for (int i = 0; i < dlTasks.size(); i++) {
+            DlTask t = dlTasks.get(i);
+            String txt = (i + 1) + ". [" + t.state + "] " + t.name
+                    + (t.error.isEmpty() ? "" : "（" + t.error + "）");
+            Label lb = new Label(txt);
+            lb.getStyleClass().addAll("muted", "small");
+            lb.setWrapText(true);
+            customTaskRows.getChildren().add(lb);
+        }
+    }
+
+    /** 记录一条下载历史（download-history.txt，最多保留 50 行） */
+    private void recordDownloadHistory(Path out) {
+        try {
+            Path f = Launcher.appDir().resolve("download-history.txt");
+            List<String> lines = Files.exists(f)
+                    ? new ArrayList<>(Files.readAllLines(f, StandardCharsets.UTF_8))
+                    : new ArrayList<>();
+            lines.add(LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+                    + "\t" + out.getFileName() + "\t" + out);
+            while (lines.size() > 50) lines.removeFirst();
+            Files.write(f, lines, StandardCharsets.UTF_8);
+        } catch (Exception ignored) { }
+    }
+
+    private String historyText() {
+        try {
+            Path f = Launcher.appDir().resolve("download-history.txt");
+            if (!Files.exists(f)) return "最近下载：暂无记录";
+            List<String> lines = Files.readAllLines(f, StandardCharsets.UTF_8);
+            StringBuilder sb = new StringBuilder("最近下载：");
+            int from = Math.max(0, lines.size() - 5);
+            for (int i = lines.size() - 1; i >= from; i--) {
+                String[] parts = lines.get(i).split("\t");
+                if (parts.length >= 2) sb.append("\n· ").append(parts[0]).append("  ").append(parts[1]);
+            }
+            return sb.toString();
+        } catch (Exception ex) {
+            return "最近下载：读取失败";
+        }
+    }
+
+    private void startCustomPoll() {
+        stopCustomPoll();
+        customPoll = new Timeline(new KeyFrame(Duration.millis(300), e -> updateCustomProgress()));
+        customPoll.setCycleCount(Animation.INDEFINITE);
+        customPoll.play();
+    }
+
+    private void stopCustomPoll() {
+        if (customPoll != null) { customPoll.stop(); customPoll = null; }
+    }
+
+    private void updateCustomProgress() {
+        long got = mc.monitor.liveBytes();
+        long total = mc.monitor.estimatedTotalBytes();
+        if (total > 0) customBar.setProgress(Math.min(1, (double) got / total));
+        long now = System.currentTimeMillis();
+        double speed = (got - customLastBytes) * 1000.0 / Math.max(1, now - customLastMs);
+        customLastBytes = got;
+        customLastMs = now;
+        int idx = 0;
+        for (int i = 0; i < dlTasks.size(); i++) {
+            if ("下载中".equals(dlTasks.get(i).state)) { idx = i + 1; break; }
+        }
+        String state = mc.monitor.paused() ? "已暂停" : "下载中";
+        customStatus.setText((idx > 0 ? idx + "/" + dlTasks.size() + " " : "") + state + " "
+                + fmtSize(got) + (total > 0 ? " / " + fmtSize(total) : "")
+                + " · " + fmtSize((long) speed) + "/s");
+        customPauseBtn.setText(mc.monitor.paused() ? "继续" : "暂停");
+        if (!mc.monitor.running()) stopCustomPoll();
+    }
+
+    private void openFolder(Path dir) {
+        try {
+            if (dir != null) Desktop.getDesktop().open(dir.toFile());
+        } catch (Exception ex) {
+            showToast("打开文件夹失败：" + ex.getMessage(), true);
         }
     }
 
@@ -6516,11 +7185,31 @@ public final class App extends Application {
         modList.setPlaceholder(new Label("mods 文件夹是空的：点「添加 Mod」，或把 .jar / .mrpack 整合包直接拖进窗口"));
         modList.setPrefHeight(220);
         modList.setCellFactory(lv -> new ListCell<>() {
+            private final CheckBox cb = new CheckBox();
+            private final Label name = new Label();
+            private final HBox box = new HBox(10, cb, name);
+            {
+                box.setAlignment(Pos.CENTER_LEFT);
+                cb.setOnAction(e -> {
+                    MinecraftService.ModEntry m = getItem();
+                    if (m == null) return;
+                    try {
+                        mc.setModEnabled(m.fileName(), cb.isSelected(), effectiveModsDir());
+                        log((cb.isSelected() ? "已启用 mod：" : "已禁用 mod：") + m.fileName());
+                        modStatus.setText("");
+                    } catch (Exception ex) {
+                        modStatus.setText("操作失败：" + ex.getMessage());
+                    }
+                    refreshMods();
+                });
+            }
             @Override protected void updateItem(MinecraftService.ModEntry m, boolean empty) {
                 super.updateItem(m, empty);
-                if (empty || m == null) { setText(null); return; }
-                setText((m.enabled() ? "● " : "○ ") + m.fileName()
-                        + "（" + fmtSize(m.size()) + (m.enabled() ? "" : " · 已禁用") + "）");
+                if (empty || m == null) { setText(null); setGraphic(null); return; }
+                setText(null);
+                cb.setSelected(m.enabled());
+                name.setText(m.fileName() + "（" + fmtSize(m.size()) + (m.enabled() ? "" : " · 已禁用") + "）");
+                setGraphic(box);
             }
         });
         Button addBtn = new Button("添加 Mod…");
@@ -6543,10 +7232,14 @@ public final class App extends Application {
         Button updBtn = new Button("检查更新");
         updBtn.getStyleClass().add("ghost-btn");
         updBtn.setOnAction(e -> onCheckModUpdates());
+        modUpdAllBtn = new Button("全部更新");
+        modUpdAllBtn.getStyleClass().add("ghost-btn");
+        modUpdAllBtn.setDisable(true);
+        modUpdAllBtn.setOnAction(e -> onModUpdateAll());
         Button checkBtn = new Button("模组体检");
         checkBtn.getStyleClass().add("ghost-btn");
         checkBtn.setOnAction(e -> onModCheck());
-        HBox modActions = new HBox(10, addBtn, toggleBtn, delBtn, openBtn, updBtn, checkBtn);
+        HBox modActions = new HBox(10, addBtn, toggleBtn, delBtn, openBtn, updBtn, modUpdAllBtn, checkBtn);
         modActions.setAlignment(Pos.CENTER_LEFT);
         modStatus = new Label("");
         modStatus.getStyleClass().addAll("muted", "small");
@@ -8838,25 +9531,6 @@ public final class App extends Application {
         winTitleField.focusedProperty().addListener((o, a, b) -> {
             if (!Boolean.TRUE.equals(b)) { windowTitle = winTitleField.getText().trim(); saveConfig(); }
         });
-        Label customLb = new Label("自定义信息");
-        customLb.getStyleClass().addAll("muted", "small");
-        customInfoField = new TextField(customInfo);
-        customInfoField.getStyleClass().add("dark-box");
-        customInfoField.setPromptText("启动器/窗口上的自定义文案");
-        customInfoField.setOnAction(e -> {
-            customInfo = customInfoField.getText().trim();
-            saveConfig();
-            refreshTitleText();
-        });
-        customInfoField.focusedProperty().addListener((o, a, b) -> {
-            if (!Boolean.TRUE.equals(b)) {
-                customInfo = customInfoField.getText().trim();
-                saveConfig();
-                refreshTitleText();
-            }
-        });
-        Label customNote = new Label("显示在启动器标题栏与游戏窗口标题上");
-        customNote.getStyleClass().addAll("muted-2", "small");
         Label visLb = new Label("启动器可见性");
         visLb.getStyleClass().addAll("muted", "small");
         visBox = new ComboBox<>();
@@ -8887,16 +9561,102 @@ public final class App extends Application {
         sizeBox = new ComboBox<>();
         sizeBox.getStyleClass().add("dark-box");
         sizeBox.getItems().setAll("默认", "1600x900", "1920x1080", "2560x1440");
-        sizeBox.setValue("default".equals(windowSize) ? "默认"
-                : sizeBox.getItems().contains(windowSize) ? windowSize : "默认");
+        // 「自定义」平时不在列表里，只有手拉过窗口（尺寸不匹配任何预设）才临时出现
+        boolean customSize = windowSize != null && !windowSize.isBlank()
+                && !"default".equals(windowSize) && !sizeBox.getItems().contains(windowSize);
+        if (customSize) sizeBox.getItems().add("自定义");
+        sizeBox.setValue(customSize ? "自定义"
+                : "default".equals(windowSize) || windowSize == null || windowSize.isBlank()
+                ? "默认" : windowSize);
         sizeBox.valueProperty().addListener((o, a, b) -> {
-            if (b == null) return;
+            if (b == null || loading || "自定义".equals(b)) return;   // 「自定义」只是显示态，不改窗口
+            sizeBox.getItems().remove("自定义");                       // 选了具体尺寸后「自定义」自动消失
             windowSize = "默认".equals(b) ? "default" : b;
             saveConfig();
+            applyLauncherWindowSize(windowSize);   // 作用对象是启动器主窗口
         });
         VBox winCard = new VBox(8, winTip, winTitleLb, winTitleField,
-                customLb, customInfoField, customNote, visLb, visBox, priLb, priBox, sizeLb, sizeBox);
+                visLb, visBox, priLb, priBox, sizeLb, sizeBox);
         winCard.getStyleClass().add("card");
+
+        /* 启动器标题栏显示方式：无 / 默认 / 文本 / 图片 */
+        Label titleTip = new Label("标题栏");
+        titleTip.getStyleClass().add("muted");
+        ToggleGroup titleTg = new ToggleGroup();
+        RadioButton rbNone = new RadioButton("无");
+        RadioButton rbDefault = new RadioButton("默认");
+        RadioButton rbText = new RadioButton("文本");
+        RadioButton rbImage = new RadioButton("图片");
+        for (RadioButton rb : new RadioButton[]{rbNone, rbDefault, rbText, rbImage}) rb.setToggleGroup(titleTg);
+        HBox titleOpts = new HBox(32, rbNone, rbDefault, rbText, rbImage);
+        titleOpts.setAlignment(Pos.CENTER_LEFT);
+
+        TextField titleTextF = new TextField(titleText);
+        titleTextF.getStyleClass().add("dark-box");
+        titleTextF.setPromptText("标题文字，留空则用默认标题");
+        HBox.setHgrow(titleTextF, Priority.ALWAYS);
+        HBox titleTextRow = new HBox(titleTextF);
+        titleTextF.textProperty().addListener((o, a, b) -> {
+            titleText = b == null ? "" : b.trim();
+            saveConfig();
+            refreshTitleText();
+        });
+
+        ImageView titlePrev = new ImageView();
+        titlePrev.setFitHeight(30);
+        titlePrev.setPreserveRatio(true);
+        Image preTitleImg = loadTitleImage();
+        if (preTitleImg != null) titlePrev.setImage(preTitleImg);
+        Button titlePick = new Button("选择图片…");
+        titlePick.getStyleClass().add("ghost-btn");
+        Label titleImgNote = new Label(titleImage == null || titleImage.isBlank()
+                ? "未选择（显示默认文字）" : titleImage.replaceAll(".*[\\\\/]", ""));
+        titleImgNote.getStyleClass().addAll("muted-2", "small");
+        Button titleClear = makeClearTitleImageBtn(titlePrev, titleImgNote);
+        titleClear.setVisible(titleImage != null && !titleImage.isBlank());   // 未选图片时不显示
+        titleClear.setManaged(titleClear.isVisible());
+        titlePick.setOnAction(e -> {
+            FileChooser fc = new FileChooser();
+            fc.setTitle("选择标题栏图片");
+            fc.getExtensionFilters().add(new FileChooser.ExtensionFilter("图片", "*.png", "*.jpg", "*.jpeg", "*.gif", "*.bmp"));
+            File f = fc.showOpenDialog(mainStage);
+            if (f == null) return;
+            Image im = new Image(f.toURI().toString());
+            if (im.isError()) { showToast("无法读取该图片", true); return; }
+            titleImage = f.getAbsolutePath();
+            titlePrev.setImage(im);
+            titleImgNote.setText(f.getName());
+            titleClear.setVisible(true);
+            titleClear.setManaged(true);
+            saveConfig();
+            refreshTitleText();
+        });
+        HBox titleImgRow = new HBox(12, titlePrev, titlePick, titleClear, titleImgNote);
+        titleImgRow.setAlignment(Pos.CENTER_LEFT);
+
+        Runnable syncTitleRows = () -> {
+            boolean textOn = "text".equals(titleMode), imgOn = "image".equals(titleMode);
+            titleTextRow.setVisible(textOn);
+            titleTextRow.setManaged(textOn);
+            titleImgRow.setVisible(imgOn);
+            titleImgRow.setManaged(imgOn);
+        };
+        titleTg.selectedToggleProperty().addListener((o, a, b) -> {
+            if (b == null) return;
+            titleMode = b == rbNone ? "none" : b == rbText ? "text" : b == rbImage ? "image" : "default";
+            syncTitleRows.run();
+            saveConfig();
+            refreshTitleText();
+        });
+        switch (titleMode == null ? "default" : titleMode) {
+            case "none" -> rbNone.setSelected(true);
+            case "text" -> rbText.setSelected(true);
+            case "image" -> rbImage.setSelected(true);
+            default -> rbDefault.setSelected(true);
+        }
+        syncTitleRows.run();
+        VBox titleCard = new VBox(12, titleTip, titleOpts, titleTextRow, titleImgRow);
+        titleCard.getStyleClass().add("card");
 
         /* 离线皮肤（占位） */
         Label skinTip = new Label("离线皮肤");
@@ -9368,7 +10128,7 @@ public final class App extends Application {
         VBox fbCard = new VBox(10, fbTip, fbDesc, fbBtns);
         fbCard.getStyleClass().add("card");
 
-        VBox panel = new VBox(16, title, dirCard, memCard, javaCard, dlCard, winCard, skinCard, bgCard, musicCard, advCard, aboutCard, bakCard, cacheCard, fbCard);
+        VBox panel = new VBox(16, title, dirCard, memCard, javaCard, dlCard, winCard, titleCard, skinCard, bgCard, musicCard, advCard, aboutCard, bakCard, cacheCard, fbCard);
         panel.getStyleClass().add("panel");
 
                 ScrollPane scroll = new ScrollPane(panel);
@@ -11120,8 +11880,17 @@ public final class App extends Application {
         try { return Long.parseLong(s.substring(j, k)); } catch (Exception e) { return -1; }
     }
 
-    private void onLaunch() {
-        String id = installedVerBox.getValue();
+    private void onLaunch() { launchVersion("", ""); }
+
+    /**
+     * 启动游戏：versionId 为空时用界面上当前选中的版本；
+     * serverOverride 非空时启动后直接进入该服务器（「我的服务器」一键进服，
+     * 不改动该版本设置里保存的服务器地址）。
+     */
+    private void launchVersion(String versionId, String serverOverride) {
+        String id = versionId == null || versionId.isBlank() ? installedVerBox.getValue() : versionId;
+        if (versionId != null && !versionId.isBlank() && installedVerBox != null)
+            installedVerBox.setValue(versionId);   // 让界面选中项与实际启动的版本保持一致
         if (id == null || id.isBlank()) {
             alert("没有可启动的版本", "请先在「下载」页安装一个游戏版本。");
             return;
@@ -11225,7 +11994,9 @@ public final class App extends Application {
         if (!vs.javaPath.isBlank()) opts.javaPath = vs.javaPath.trim();
         if (!vs.jvmArgs.isBlank()) opts.jvmArgs = vs.jvmArgs;
         if (!vs.envVars.isBlank()) opts.envVars = vs.envVars;
-        opts.serverIp = vs.serverIp == null ? "" : vs.serverIp.trim();
+        opts.serverIp = serverOverride == null || serverOverride.isBlank()
+                ? (vs.serverIp == null ? "" : vs.serverIp.trim())
+                : serverOverride.trim();
         if ("custom".equals(vs.memoryMode)) opts.memoryMB = Math.max(512, vs.memoryMB);
         else if ("auto".equals(vs.memoryMode)) {
             StringBuilder memNote = new StringBuilder();
@@ -11238,8 +12009,8 @@ public final class App extends Application {
             log("自动配置内存（全局）：" + memNote);
         }
         // 版本跟随全局 + 全局=自定义：用全局滑块值（LaunchOpts 为空时回退 mc.memoryMB）
-        // 全局设置：窗口大小 / 游戏参数 / 内存管理（GC）
-        opts.windowSize = windowSize;
+        // 全局设置：游戏参数 / 内存管理（GC）
+        // 注意：「窗口大小」设置的是启动器主窗口，不传给游戏（游戏窗口尺寸由游戏内设置决定）
         opts.gameArgs = gameArgs;
         // 离线皮肤（仅离线登录时生效，由 MinecraftService 注入皮肤贴图）
         opts.skinMode = offlineSkin;
@@ -12871,14 +13642,14 @@ public final class App extends Application {
         VBox.setVgrow(voxCard, Priority.ALWAYS);
         voxDesc.prefWidthProperty().bind(voxCard.widthProperty().subtract(32));
 
-        // 三张卡片并排
+        // 三张卡片并排（高度按内容走，不抢纵向空间，把余量留给下面的「我的服务器」）
         HBox row1 = new HBox(14, sakuraCard, terraCard, voxCard);
         HBox.setHgrow(sakuraCard, Priority.ALWAYS);
         HBox.setHgrow(terraCard, Priority.ALWAYS);
         HBox.setHgrow(voxCard, Priority.ALWAYS);
-        VBox.setVgrow(row1, Priority.ALWAYS);
+        row1.setAlignment(Pos.TOP_LEFT);
         VBox cards = new VBox(14, row1);
-        VBox.setVgrow(cards, Priority.ALWAYS);
+        cards.setMinHeight(Region.USE_PREF_SIZE);
 
         /* ---- 我的服务器（Server List Ping：Motd / 在线人数 / 延迟） ---- */
         Label srvTip = new Label("我的服务器");
@@ -12900,10 +13671,17 @@ public final class App extends Application {
         HBox addRow = new HBox(8, srvNameField, srvAddrField, srvAddBtn, srvRefreshBtn);
         addRow.setAlignment(Pos.CENTER_LEFT);
         srvCards = new VBox(8);
-        srvStatus = new Label("添加服务器后自动查询 Motd 与延迟");
+        ScrollPane srvScroll = new ScrollPane(srvCards);
+        srvScroll.getStyleClass().add("srv-scroll");
+        srvScroll.setMinHeight(52);
+        srvScroll.setPrefViewportHeight(92);
+        wrapScroll(srvScroll);
+        VBox.setVgrow(srvScroll, Priority.ALWAYS);
+        srvStatus = new Label("添加服务器后自动查询 Motd 与延迟；点服务器行可选用版本并直接启动进服（列表已保存，重启后仍会保留）");
         srvStatus.getStyleClass().addAll("muted", "small");
-        VBox srvCard = new VBox(10, srvTip, addRow, srvCards, srvStatus);
+        VBox srvCard = new VBox(10, srvTip, addRow, srvScroll, srvStatus);
         srvCard.getStyleClass().add("card");
+        VBox.setVgrow(srvCard, Priority.ALWAYS);
         renderServers();   // 配置里已有的服务器先渲染出来（ping 由「刷新全部」或添加时触发）
 
         VBox panel = new VBox(14, head, cards, srvCard);
@@ -12942,6 +13720,12 @@ public final class App extends Application {
         renderServers();
     }
 
+    /** 服务器行悬停底色（浅色/深色壁纸下都能分辨的一抹青色） */
+    private static final String SRV_ROW_FLAT =
+            "-fx-padding: 4 8; -fx-background-radius: 10; -fx-background-color: transparent;";
+    private static final String SRV_ROW_HOVER =
+            "-fx-padding: 4 8; -fx-background-radius: 10; -fx-background-color: rgba(45, 212, 191, 0.16);";
+
     /** 重建服务器行（ping 状态归零为「…」）；空列表显示占位文案 */
     private void renderServers() {
         if (srvCards == null) return;
@@ -12949,7 +13733,8 @@ public final class App extends Application {
         synchronized (serverList) { items = new ArrayList<>(serverList); }
         srvCards.getChildren().clear();
         if (items.isEmpty()) {
-            Label ph = new Label("还没有服务器：在上方输入地址添加，可查询 Motd、在线人数与延迟");
+            Label ph = new Label("还没有服务器：在上方输入地址添加（添加后自动保存，下次启动仍会列出），"
+                    + "可查询 Motd、在线人数与延迟；点服务器行可选用哪个版本一键进服");
             ph.getStyleClass().addAll("muted", "small");
             srvCards.getChildren().add(ph);
             if (srvStatus != null) srvStatus.setText("添加服务器后自动查询 Motd 与延迟");
@@ -12960,6 +13745,9 @@ public final class App extends Application {
             nm.getStyleClass().add("bold");
             Label addr = new Label(s.address);
             addr.getStyleClass().addAll("muted", "small");
+            Label ver = new Label(s.versionId == null || s.versionId.isBlank()
+                    ? "未绑定版本（点击选择）" : verDisplay(s.versionId));
+            ver.getStyleClass().addAll("muted", "small");
             Label ping = new Label("…");
             ping.getStyleClass().add("small");
             ping.setPrefWidth(64);
@@ -12969,14 +13757,102 @@ public final class App extends Application {
             HBox.setHgrow(motd, Priority.ALWAYS);
             Button del = new Button("✕");
             del.getStyleClass().add("ghost-btn");
+            del.addEventFilter(MouseEvent.MOUSE_CLICKED, javafx.event.Event::consume);   // 别触发行点击
             del.setOnAction(e -> deleteServer(s));
-            HBox row = new HBox(10, nm, addr, ping, motd, del);
+            HBox row = new HBox(10, nm, addr, ver, ping, motd, del);
             row.setAlignment(Pos.CENTER_LEFT);
+            row.setCursor(Cursor.HAND);
+            row.setStyle(SRV_ROW_FLAT);
+            row.setOnMouseEntered(e -> row.setStyle(SRV_ROW_HOVER));
+            row.setOnMouseExited(e -> row.setStyle(SRV_ROW_FLAT));
+            row.setOnMouseClicked(e -> showServerDetail(s));   // 点行：进入服务器二级页选版本并一键进服
             row.getProperties().put("srvEntry", s);
             row.getProperties().put("srvPing", ping);
             row.getProperties().put("srvMotd", motd);
             srvCards.getChildren().add(row);
         }
+    }
+
+    /**
+     * 点服务器行：选择用哪个已安装版本启动，并直接启动游戏进入该服务器。
+     * 选定的版本会记在服务器条目上（versionId，随 config.json 持久化），下次默认沿用。
+     */
+    /**
+     * 服务器二级页：选择用哪个已安装版本启动，并直接启动游戏进入该服务器。
+     * 选定的版本记在服务器条目上（versionId，随 config.json 持久化），下次默认沿用。
+     */
+    private void showServerDetail(ServerEntry entry) {
+        if (entry == null) return;
+        if (!Platform.isFxApplicationThread()) {
+            Platform.runLater(() -> showServerDetail(entry));
+            return;
+        }
+        List<String> installed = mc.getInstalled();
+        HBox head = frpSubHead("进入服务器", entry.name + "  ·  " + entry.address);
+
+        Label vLbl = new Label("使用版本");
+        vLbl.getStyleClass().add("bold");
+        ComboBox<String> verBox = new ComboBox<>();
+        verBox.getStyleClass().add("dark-box");
+        verBox.setMaxWidth(460);
+        verBox.getItems().setAll(installed);
+        verBox.setCellFactory(lv -> verIdCell());
+        verBox.setButtonCell(verIdCell());
+        if (!installed.isEmpty()) {
+            String def = entry.versionId != null && installed.contains(entry.versionId) ? entry.versionId
+                    : (installedVerBox != null && installed.contains(installedVerBox.getValue())
+                    ? installedVerBox.getValue() : installed.get(0));
+            verBox.setValue(def);
+        }
+        hardenComboPopups(verBox);
+
+        Label tip = new Label(installed.isEmpty()
+                ? "还没有安装任何游戏版本：请先到「下载」页安装一个版本，再回来启动进服。"
+                : "启动后会自动连进这台服务器，跳过主菜单；下次点这台服务器会记住这次选的版本"
+                + "（不会改动该版本设置里保存的服务器地址）。");
+        tip.getStyleClass().addAll("muted", "small");
+        tip.setWrapText(true);
+
+        Button run = new Button("启动游戏并进入");
+        run.getStyleClass().add("accent-btn");
+        run.setPrefWidth(170);
+        run.setDisable(installed.isEmpty());
+        run.setOnAction(e -> {
+            String id = verBox.getValue();
+            if (id == null || id.isBlank()) return;
+            entry.versionId = id;
+            saveConfig();
+            renderServers();               // 总览页行内的版本标签同步刷新
+            launchVersion(id, entry.address);
+        });
+
+        Label state = new Label("点击「刷新状态」查询在线人数与延迟");
+        state.getStyleClass().addAll("muted", "small");
+        Button refresh = new Button("刷新状态");
+        refresh.getStyleClass().add("ghost-btn");
+        refresh.setOnAction(e -> {
+            state.setText("正在查询…");
+            pool.submit(() -> {
+                ServerPing.PingResult r = ServerPing.ping(entry.address, 4000);
+                Platform.runLater(() -> state.setText(r.ok()
+                        ? "在线 · " + r.latencyMs() + "ms"
+                        + (r.players().isBlank() ? "" : " · " + r.players())
+                        + (r.version().isBlank() ? "" : " · " + r.version())
+                        + (r.motd().isBlank() ? "" : " · " + r.motd())
+                        : "离线：" + r.error()));
+            });
+        });
+        HBox actions = new HBox(10, run, refresh);
+        actions.setAlignment(Pos.CENTER_LEFT);
+
+        VBox card = new VBox(12, vLbl, verBox, tip, actions, state);
+        card.getStyleClass().add("card");
+
+        VBox page = new VBox(16, head, card);
+        page.getStyleClass().add("panel");
+        page.setPadding(new Insets(4, 0, 0, 0));
+        srvDetailPage = page;
+        showPage(page, "联机 / 进入服务器");
     }
 
     /** 后台逐个 ping 全部服务器并回填对应行（4s 超时，串行避免并发打爆慢服务器） */
@@ -13850,6 +14726,9 @@ public final class App extends Application {
         // 设置页：游戏窗口 / 启动行为 / 高级选项
         public String windowTitle = "";
         public String customInfo = "";
+        public String titleMode = "default";     // 启动器标题栏：none | default | text | image
+        public String titleText = "";            // 文本模式的标题文字（空 = 默认标题）
+        public String titleImage = "";           // 图片模式的图片路径
         public String launcherVis = "keep";      // keep | hide | exit
         public String processPriority = "normal"; // low | normal | high
         public String windowSize = "default";    // default | 宽x高
@@ -13867,6 +14746,7 @@ public final class App extends Application {
         public String customBgFile = "";         // 自定义背景图路径（位于 YHCL/bg/）
         public double customBgDim = 0.35;        // 背景暗色蒙版不透明度 0~0.8
         public String customBgFit = "smart";     // 背景图自适应方式（smart/center/fit/stretch/tile/四角）
+        public String customDlDir = "";          // 自定义下载的保存目录（空 = Windows「下载」文件夹）
         public String musicFile = "";            // 背景音乐单曲路径（导入后位于 YHCL/music/）
         public String musicDir = "";             // 音乐文件夹（优先于单曲，扫描建播放列表）
         public double musicVolume = 0.5;         // 背景音乐音量 0~1
@@ -13893,6 +14773,8 @@ public final class App extends Application {
     public static final class ServerEntry {
         public String name = "";
         public String address = "";
+        /** 绑定的游戏版本 id（点服务器行选定的启动版本，空 = 未绑定） */
+        public String versionId = "";
     }
 
     /** 收藏条目：ModSearchResult 快照 + 所属下载模块（kind = mod | modpack | shader | resourcepack） */
@@ -14086,10 +14968,11 @@ public final class App extends Application {
             Config c = mapper.readValue(CONFIG.toFile(), Config.class);
             loading = true;
             try {
-                // 恢复上次窗口大小（边缘拉伸后保存的；旧配置 0 = 用默认）
+                // 恢复上次窗口大小（边缘拉伸后保存的；旧配置 0 = 用默认）；超出屏幕可视区时收缩，避免压住任务栏
                 if (mainStage != null && c.winW >= 980 && c.winH >= 660) {
-                    mainStage.setWidth(c.winW);
-                    mainStage.setHeight(c.winH);
+                    javafx.geometry.Rectangle2D vb = javafx.stage.Screen.getPrimary().getVisualBounds();
+                    mainStage.setWidth(Math.min(c.winW, vb.getWidth()));
+                    mainStage.setHeight(Math.min(c.winH, vb.getHeight()));
                 }
                 if (c.gameDir != null && !c.gameDir.isBlank()) mc.gameDir = Path.of(c.gameDir);
                 lastVersionId = c.lastVersion == null ? "" : c.lastVersion;
@@ -14133,7 +15016,12 @@ public final class App extends Application {
                 // 联机页「我的服务器」
                 synchronized (serverList) {
                     serverList.clear();
-                    if (c.servers != null) for (ServerEntry s : c.servers) if (s != null && s.address != null && !s.address.isBlank()) serverList.add(s);
+                    if (c.servers != null) for (ServerEntry s : c.servers) {
+                        if (s == null || s.address == null || s.address.isBlank()) continue;
+                        if (s.name == null || s.name.isBlank()) s.name = s.address;
+                        if (s.versionId == null) s.versionId = "";
+                        serverList.add(s);
+                    }
                 }
                 Platform.runLater(this::renderServers);   // UI 已在 start() 中构建，回填服务器行
 
@@ -14191,10 +15079,17 @@ public final class App extends Application {
 
                 // 设置页：游戏窗口 / 启动行为 / 高级选项
                 windowTitle = c.windowTitle == null ? "" : c.windowTitle;
+                titleMode = c.titleMode == null || c.titleMode.isBlank() ? "default" : c.titleMode;
+                titleText = c.titleText == null ? "" : c.titleText;
+                titleImage = c.titleImage == null ? "" : c.titleImage;
+                Platform.runLater(this::refreshTitleText);   // 标题栏按保存的模式恢复（文字/图片/无）
                 customInfo = c.customInfo == null ? "" : c.customInfo;
                 launcherVis = c.launcherVis == null || c.launcherVis.isBlank() ? "keep" : c.launcherVis;
                 processPriority = c.processPriority == null || c.processPriority.isBlank() ? "normal" : c.processPriority;
                 windowSize = c.windowSize == null || c.windowSize.isBlank() ? "default" : c.windowSize;
+                // 保存的是预设分辨率时，直接把启动器窗口调成该尺寸
+                if (mainStage != null && !"default".equals(windowSize) && !"自定义".equals(windowSize))
+                    applyLauncherWindowSize(windowSize);
                 memOptimize = c.memOptimize;
                 gameArgs = c.gameArgs == null ? "" : c.gameArgs;
                 preLaunchCmd = c.preLaunchCmd == null ? "" : c.preLaunchCmd;
@@ -14207,6 +15102,11 @@ public final class App extends Application {
                 customBgFile = c.customBgFile == null ? "" : c.customBgFile;
                 customBgDim = c.customBgDim >= 0 && c.customBgDim <= 0.8 ? c.customBgDim : 0.35;
                 bgFitMode = bgFitKey(bgFitText(c.customBgFit == null ? "smart" : c.customBgFit));
+                customDlDir = c.customDlDir == null ? "" : c.customDlDir;
+                if (customDirField != null && !customDlDir.isBlank()) {
+                    String keep = customDlDir;
+                    Platform.runLater(() -> customDirField.setText(keep));
+                }
                 if (bgFitBox != null) bgFitBox.setValue(bgFitText(bgFitMode));
                 musicFile = c.musicFile == null ? "" : c.musicFile;
                 musicDir = c.musicDir == null ? "" : c.musicDir;
@@ -14229,8 +15129,14 @@ public final class App extends Application {
                         : "hide".equals(launcherVis) ? visBox.getItems().get(1) : visBox.getItems().get(2));
                 if (priBox != null) priBox.setValue("low".equals(processPriority) ? "低"
                         : "high".equals(processPriority) ? "高" : "中（平衡）");
-                if (sizeBox != null) sizeBox.setValue("default".equals(windowSize) ? "默认"
-                        : sizeBox.getItems().contains(windowSize) ? windowSize : "默认");
+                if (sizeBox != null) {
+                    // 保存的是手拉尺寸（非预设）→ 临时把「自定义」加进列表并选中
+                    boolean cs = windowSize != null && !windowSize.isBlank()
+                            && !"default".equals(windowSize) && !sizeBox.getItems().contains(windowSize);
+                    if (cs && !sizeBox.getItems().contains("自定义")) sizeBox.getItems().add("自定义");
+                    sizeBox.setValue(cs ? "自定义"
+                            : "default".equals(windowSize) ? "默认" : windowSize);
+                }
                 if (gcBox != null) gcBox.setValue("g1".equals(gcMode) ? gcBox.getItems().get(1)
                         : "zgc".equals(gcMode) ? gcBox.getItems().get(2)
                         : "shenandoah".equals(gcMode) ? gcBox.getItems().get(3) : gcBox.getItems().get(0));
@@ -14314,6 +15220,9 @@ public final class App extends Application {
             }
             c.windowTitle = windowTitle;
             c.customInfo = customInfo;
+            c.titleMode = titleMode;
+            c.titleText = titleText;
+            c.titleImage = titleImage;
             c.launcherVis = launcherVis;
             c.processPriority = processPriority;
             c.windowSize = windowSize;
@@ -14329,6 +15238,7 @@ public final class App extends Application {
             c.customBgFile = customBgFile;
             c.customBgDim = customBgDim;
             c.customBgFit = bgFitMode;
+            c.customDlDir = customDlDir;
             c.musicFile = musicFile;
             c.musicDir = musicDir;
             c.musicVolume = musicVolume;
