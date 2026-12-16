@@ -309,6 +309,19 @@
   -fx-padding: 0 6 0 0;
 }
 
+/* 设置页短选项下拉（启动器可见性/进程优先级/窗口大小/下载源等）：宽度贴合文字，
+   高度由 Java 侧绑定到同页文本输入框（按钮单元格不再自己撑高度） */
+.combo-box.dark-box.compact-combo {
+  -fx-padding: 0 8;
+}
+.combo-box.dark-box.compact-combo > .list-cell {
+  -fx-padding: 0 4 0 2;
+  -fx-alignment: center-left;
+}
+.combo-box.dark-box.compact-combo .arrow-button {
+  -fx-padding: 0 6 0 0;
+}
+
 /* ---- 标签 chip ---- */
 .chip {
   -fx-background-color: rgba(255, 255, 255, 0.75);

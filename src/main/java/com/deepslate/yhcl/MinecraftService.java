@@ -10,6 +10,12 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.Authenticator;
+import java.net.InetSocketAddress;
+import java.net.PasswordAuthentication;
+import java.net.Proxy;
+import java.net.ProxySelector;
+import java.net.SocketAddress;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -36,6 +42,75 @@ import java.util.zip.ZipInputStream;
 
 public final class MinecraftService {
 
+    /* ==================== 网络代理（设置页「网络」卡片） ==================== */
+    // HttpClient 是不可变对象，代理只能在创建时确定；这里挂一个「动态 ProxySelector」，
+    // 每次请求现读静态字段，用户改代理设置后无需重建客户端即可立即生效。
+
+    static {
+        // JDK 默认禁止 CONNECT 隧道使用 Basic 代理认证，会导致需要账号密码的 HTTP 代理始终 407；
+        // 置空该属性放开（只在用户自己配了代理账号时才会真正发送凭据）。
+        if (System.getProperty("jdk.http.auth.tunneling.disabledSchemes") == null) {
+            System.setProperty("jdk.http.auth.tunneling.disabledSchemes", "");
+        }
+    }
+
+    /** 代理类型：http | socks5 */
+    private static volatile String PROXY_TYPE = "http";
+    private static volatile String PROXY_HOST = "";
+    private static volatile int PROXY_PORT = 0;
+    private static volatile String PROXY_USER = "";
+    private static volatile String PROXY_PASS = "";
+
+    /** 是否已配置代理（主机非空且端口有效） */
+    public static boolean proxyConfigured() {
+        return !PROXY_HOST.isBlank() && PROXY_PORT > 0;
+    }
+
+    /** 应用代理设置：enabled=false 或主机为空 = 直连 */
+    public static void applyProxy(boolean enabled, String type, String host, int port,
+                                  String user, String pass) {
+        PROXY_TYPE = "socks5".equals(type) ? "socks5" : "http";
+        PROXY_HOST = enabled && host != null ? host.trim() : "";
+        PROXY_PORT = enabled ? Math.max(0, Math.min(65535, port)) : 0;
+        PROXY_USER = user == null ? "" : user;
+        PROXY_PASS = pass == null ? "" : pass;
+    }
+
+    /** 当前代理的人话描述（设置页与诊断展示用） */
+    public static String proxyLabel() {
+        if (!proxyConfigured()) return "直连";
+        return ("socks5".equals(PROXY_TYPE) ? "SOCKS5 " : "HTTP ") + PROXY_HOST + ":" + PROXY_PORT;
+    }
+
+    /** 动态代理选择器：每次请求按当前设置决定走代理还是直连 */
+    private static final ProxySelector DYNAMIC_PROXY = new ProxySelector() {
+        @Override
+        public List<Proxy> select(URI uri) {
+            if (!proxyConfigured() || uri == null || uri.getHost() == null) return List.of(Proxy.NO_PROXY);
+            String h = uri.getHost().toLowerCase(Locale.ROOT);
+            // 本机地址永不走代理（联机隧道 / 本地服务）
+            if (h.equals("localhost") || h.equals("127.0.0.1") || h.equals("::1") || h.equals("0.0.0.0")) {
+                return List.of(Proxy.NO_PROXY);
+            }
+            Proxy.Type t = "socks5".equals(PROXY_TYPE) ? Proxy.Type.SOCKS : Proxy.Type.HTTP;
+            return List.of(new Proxy(t, new InetSocketAddress(PROXY_HOST, PROXY_PORT)));
+        }
+
+        @Override
+        public void connectFailed(URI uri, SocketAddress sa, IOException ioe) {
+            // 连接失败由 HttpClient 自己抛给调用方，这里无需额外处理
+        }
+    };
+
+    /** 代理账号密码：只在代理返回 407 时提供；普通站点 401 不代填 */
+    private static final Authenticator PROXY_AUTH = new Authenticator() {
+        @Override
+        protected PasswordAuthentication getPasswordAuthentication() {
+            if (getRequestorType() != RequestorType.PROXY || PROXY_USER.isBlank()) return null;
+            return new PasswordAuthentication(PROXY_USER, PROXY_PASS.toCharArray());
+        }
+    };
+
     // 必须强制 HTTP/1.1：默认协商 HTTP/2 时 JDK 会把同一主机的全部并发请求多路复用到
     // 一条 TCP 连接上，64 线程/分片并发实际只有一条连接的带宽，下载必慢；且一条 h2 连接的
     // TCP 队头阻塞会拖住所有流，几千个小文件挤在同一连接上还会因响应头排队超 30s 超时反复失败。
@@ -44,12 +119,16 @@ public final class MinecraftService {
             .version(HttpClient.Version.HTTP_1_1)
             .followRedirects(HttpClient.Redirect.NORMAL)
             .connectTimeout(Duration.ofSeconds(10))   // 10 秒连不上就判死换源，别让黑洞主机拖满长超时
+            .proxy(DYNAMIC_PROXY)
+            .authenticator(PROXY_AUTH)
             .build();
     /** 版本列表（maven-metadata）专用客户端：连接超时压到 5 秒，官方源是黑洞时能快速放弃 */
     private static final HttpClient META_HTTP = HttpClient.newBuilder()
             .version(HttpClient.Version.HTTP_1_1)
             .followRedirects(HttpClient.Redirect.NORMAL)
             .connectTimeout(Duration.ofSeconds(5))
+            .proxy(DYNAMIC_PROXY)
+            .authenticator(PROXY_AUTH)
             .build();
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final int MAX_RETRY = 5;
@@ -2012,8 +2091,11 @@ public final class MinecraftService {
 
     public Process launch(String id, GameProfile profile,
                           Consumer<String> log, Consumer<Double> prog, LaunchOpts o) throws Exception {
+        if (monitor.cancelRequested()) throw new IOException("已取消启动");
         log.accept("准备启动 " + id + " …");
         JsonNode root = prepare(id, log, prog, null);
+        // 准备资源（下载/校验）期间用户点了悬浮球取消：不再拉起游戏进程
+        if (monitor.cancelRequested()) throw new IOException("已取消启动");
 
         Path nativesDir = gameDir.resolve("versions").resolve(id).resolve("natives");
         String cp = String.join(";", buildClasspath(root));
@@ -2511,6 +2593,64 @@ public final class MinecraftService {
         else if (s1 > s0) sb.append("镜像更快 →「智能测速」将优先镜像源。");
         else sb.append("官方更快 →「智能测速」将优先官方源。");
         return sb.toString();
+    }
+
+    /* ==================== 网络诊断（设置页「网络 → 重新检测」） ==================== */
+
+    /** 单条诊断结果：name 服务名；ok 是否连通；ms 延迟；detail 状态码或错误摘要 */
+    public record DiagResult(String name, String url, boolean ok, long ms, String detail) {}
+
+    /** 并发探测各服务连通性与延迟（官方源 / BMCLAPI / Modrinth / CurseForge 镜像） */
+    public List<DiagResult> networkDiagnostics() {
+        String[][] targets = {
+                { "Mojang 官方源", "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json" },
+                { "BMCLAPI 镜像", "https://bmclapi2.bangbang93.com/mc/game/version_manifest_v2.json" },
+                { "Modrinth", "https://api.modrinth.com/v2/search?query=minecraft&limit=1" },
+                { "CurseForge 镜像（MCIM）",
+                        "https://mod.mcimirror.top/curseforge/v1/mods/search?gameId=432&pageSize=1" },
+        };
+        DiagResult[] out = new DiagResult[targets.length];
+        Thread[] ts = new Thread[targets.length];
+        for (int i = 0; i < targets.length; i++) {
+            final int idx = i;
+            ts[i] = new Thread(() -> out[idx] = probeService(targets[idx][0], targets[idx][1]),
+                    "yhcl-netdiag-" + i);
+            ts[i].setDaemon(true);
+            ts[i].start();
+        }
+        for (Thread t : ts) {
+            try { t.join(); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+        }
+        List<DiagResult> list = new ArrayList<>();
+        for (DiagResult r : out) if (r != null) list.add(r);
+        return list;
+    }
+
+    /** 探测单个服务：GET 并丢弃响应体，8 秒超时（并发跑，最坏 8 秒出全部结果） */
+    private DiagResult probeService(String name, String url) {
+        long t0 = System.currentTimeMillis();
+        try {
+            HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+                    .timeout(Duration.ofSeconds(8))
+                    .header("User-Agent", "YHCL/" + Launcher.VERSION)
+                    .GET().build();
+            HttpResponse<Void> resp = HTTP.send(req, HttpResponse.BodyHandlers.discarding());
+            long ms = System.currentTimeMillis() - t0;
+            int sc = resp.statusCode();
+            // 3xx 也算通（部分镜像会跳转），只有 4xx/5xx 与连接失败才判不可用
+            return new DiagResult(name, url, sc >= 200 && sc < 400, ms, "HTTP " + sc);
+        } catch (Exception ex) {
+            return new DiagResult(name, url, false, System.currentTimeMillis() - t0, briefErr(ex));
+        }
+    }
+
+    /** 异常 → 短描述（网络诊断展示用，取最内层原因） */
+    private static String briefErr(Throwable ex) {
+        Throwable t = ex;
+        while (t.getCause() != null && t.getCause() != t) t = t.getCause();
+        String m = t.getMessage();
+        String s = t.getClass().getSimpleName() + (m == null || m.isBlank() ? "" : "：" + m);
+        return s.length() > 80 ? s.substring(0, 80) + "…" : s;
     }
 
     private static String fmtSpeed(long bps) {
